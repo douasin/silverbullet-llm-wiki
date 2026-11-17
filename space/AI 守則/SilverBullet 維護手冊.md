@@ -5,7 +5,7 @@ ${widgets.commandButton("📋 複製整頁", "Copy Page Content")}
 給透過 MCP connector 操作這個筆記空間的 AI。這頁就是 `readme()` 回的內容,是這個空間與所有工具用法的唯一說明;
 各工具自己的說明只有一句用途。工具:readme / list_pages / read_page / write_page / delete_page,
 版控三件組 page_history / page_diff / restore_page,
-知識庫六件 kb_index / kb_read / kb_read_original / kb_write / kb_deprecate / kb_append_index_tags。
+知識庫七件 kb_index / kb_read / kb_read_original / kb_glossary / kb_write / kb_deprecate / kb_append_index_tags。
 **動手前把這頁讀完**。
 
 `readme()` 回的第一行是版本,這頁一改版本就變。`kb_write` 與 `kb_deprecate` 的 `readme` 參數填這個版本。
@@ -89,6 +89,7 @@ ${widgets.commandButton("📋 複製整頁", "Copy Page Content")}
 知識頁一律經工具讀寫。不要 list_pages 掃 `kb/`、不要 write_page 改 `kb/` 下的頁。
 index 頁上每一行是兩種之一:子分類行 `- [[kb/index/<路徑>]] #tag…`(tag 是路由用的主題與子分類名),
 或知識頁行 `- [[kb/<name>]] #<型態> — <總結>`(型態是 knowledge / decision / record / source 之一)。
+另有一種 `- [[kb/glossary/<分類>]] #glossary` 行,表示這個分類有詞意查表(glossary),用 `kb_glossary` 讀,不 `read_page`。
 所有 kb 工具的 `name` 不含 `kb/`(行上顯示 `[[kb/<name>]]`,傳 `<name>`)。
 
 **讀**
@@ -104,6 +105,9 @@ index 頁上每一行是兩種之一:子分類行 `- [[kb/index/<路徑>]] #tag�
 5. 要推翻或偏離既有設計前,先在相關分類找型態為 `#decision` 的行、`kb_read` 讀理由,回報時引用。
 6. 對不上就用自身知識作答並標明未命中;問題明明屬於某分類但 tag 沒把你帶過去,徵得使用者許可後
    `kb_append_index_tags(index, tags)`(`index` 是那個分類的路徑,`tags` 是要補的詞)。
+7. 詞意查表(glossary):每個分類可以有一張「詞 → 詞意」的表,記這個分類裡的用語是什麼意思。`kb_index` 的分類清單上
+   標 `［glossary N 條］` 的分類有;`kb_glossary(<分類>)` 回那個分類的整張表,一行一條 `- <詞> — <詞意>`,
+   詞後面的 `（同：…）` 是同一件事的其它叫法。只回那一層,上層分類的表要另外讀。
 
 **寫**:kb 裡的頁寫了就不能直接改。要動任何一頁(不論是誰、什麼時候寫的,包含你剛寫錯的)只有下面四種做法,
 照「舊頁的東西要留下什麼」選:
@@ -154,6 +158,21 @@ index 頁上每一行是兩種之一:子分類行 `- [[kb/index/<路徑>]] #tag�
 - `merge_target`(選填):這頁對一頁既有的 knowledge / decision / record 的處理,三選一,結果見上表。
   `{"replace": "<舊頁 name>", "reason": "…"}`、`{"deprecate": "<舊頁 name>", "reason": "…"}`、
   `{"merge": "<舊頁 name>"}`(不帶 reason)。`replace` 與 `merge` 要新舊兩頁同型態、同分類。
+
+**寫 glossary**:單位是一條詞條,不是頁。先向使用者報分類、詞、詞意,點頭才寫,一次一條:
+`kb_write(kind="glossary", index="<分類>", term="<詞>", text="<一行詞意>", readme="<版本>")`,其它參數不帶。
+成功回以 `OK kb/glossary/<分類>` 開頭。詞放在它所屬的那一層分類;分類是 kb_index 清單裡的,或使用者點頭的新分類。
+詞已經在那張表裡(別名也算,不分大小寫)會被拒收。要動既有的詞條,照「舊詞條要留下什麼」選:
+
+| 要的結果 | 做法 | 舊詞條 |
+|---|---|---|
+| 詞意錯了或過時 | `term` 填同一個詞,`merge_target` 用 `replace` 指它 | 詞意換成新的;它的別名留著 |
+| 改名 | `term` 填新詞,`merge_target` 用 `replace` 指舊詞 | 舊詞從此查不到(不會變成別名);它原有的別名留著 |
+| 兩個叫法是同一件事 | `term` 填要留下的叫法,`merge_target` 用 `merge` 指另一個 | 舊詞與它的別名都變成新詞的別名;詞意以新寫的為準 |
+| 舊詞不成立,新詞講的是另一件事 | `term` 填新詞,`merge_target` 用 `deprecate` 指舊詞 | 舊詞與它的別名都查不到 |
+| 舊詞不成立,沒有新詞 | `kb_deprecate(name="<詞>", index="<分類>", reason="…", readme="<版本>")` | 舊詞與它的別名都查不到 |
+
+`merge_target` 的形狀與知識頁相同(`replace`、`deprecate` 帶 `reason`,`merge` 不帶),指的是同一個分類裡的詞。
 
 ## 寫作風格
 

@@ -40,6 +40,9 @@ Two things differ from the gist. Summaries and originals are read separately, so
 only when it needs it. Integrity (index rows, backlinks, retired pages) is enforced by the tools at write time,
 so there is no separate lint pass.
 
+One addition: each category can carry a **glossary**, a term → meaning table (`kb_glossary`). Its unit is the
+entry, not the page; entries are added, replaced, merged as aliases, or retired through the same write tools.
+
 ## Layout
 
 | Path | What | Goes to |
