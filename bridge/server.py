@@ -73,7 +73,7 @@ LOG_LEVEL = os.environ.get("LOG_LEVEL", "info")
 SPACE_DIR = os.environ.get("SPACE_DIR", "/space")
 HISTORY_DIR = os.environ.get("HISTORY_DIR", "/history")
 GIT_SWEEP_SECONDS = int(os.environ.get("GIT_SWEEP_SECONDS", "600"))
-BUILD_TAG = "2026-11-11 (review side off the tool face; registered changes read as done)"
+BUILD_TAG = "2026-11-18 (glossary: one term table per category)"
 # pages under this prefix are user-archived: AI tools must not read or write
 # them without the user's explicit permission (allow_archived=true)
 ARCHIVE_PREFIX = "Archive/"
@@ -915,13 +915,25 @@ def _kb_append_lines(full: str, exists: bool, header: str, lines: list):
 
 
 @mcp.tool
-def kb_write(name: str, kind: str, summaries: list[dict] | None = None,
+def kb_write(name: str = "", kind: str = "", summaries: list[dict] | None = None,
              source: dict | None = None, original: str = "",
              reasoning: str = "", file: str = "", index: str = "",
-             merge_target: dict | None = None, readme: str = "") -> str:
-    """Write ONE kb page. Parameters and procedure: readme(), 知識庫
-    section."""
+             merge_target: dict | None = None, readme: str = "",
+             term: str = "", text: str = "") -> str:
+    """Write ONE kb page or ONE glossary entry. Parameters and procedure:
+    readme(), 知識庫 section."""
     _raise_when_readme_version_is_not_current("kb_write", readme)
+    if kind == KB_GLOSSARY_KIND:
+        given = [label for label, value in (("name", name), ("summaries", summaries),
+                                            ("source", source), ("original", original),
+                                            ("reasoning", reasoning), ("file", file)) if value]
+        if given:
+            raise ValueError("kb_write 拒收：\n- glossary 只帶 index、term、text（與 merge_target），"
+                             f"不得帶 {'、'.join(given)}")
+        return _kb_check_and_register_glossary_entry(
+            index, term, text, merge_target, {f["name"] for f in sb.listing()})
+    if term or text:
+        raise ValueError(f"kb_write 拒收：\n- term / text: 只有 {KB_GLOSSARY_KIND} 能帶")
     name = name.strip()
     original = _normalize_lf(original or "")
     reasoning = _normalize_lf(reasoning or "")
@@ -1226,10 +1238,13 @@ def kb_move_pending_to_index(name: str,
 
 
 @mcp.tool
-def kb_deprecate(name: str, reason: str, readme: str = "") -> str:
-    """Retire one existing kb page with nothing replacing it. Parameters and
-    procedure: readme(), 知識庫 section."""
+def kb_deprecate(name: str, reason: str, readme: str = "", index: str = "") -> str:
+    """Retire one existing kb page, or one glossary entry, with nothing
+    replacing it. Parameters and procedure: readme(), 知識庫 section."""
     _raise_when_readme_version_is_not_current("kb_deprecate", readme)
+    if index:
+        return _kb_check_and_register_glossary_retirement(
+            name, index, reason, {f["name"] for f in sb.listing()})
     name = _kb_bare_name(name, "kb_deprecate")
     reason = (reason or "").strip()
     names = {f["name"] for f in sb.listing()}
@@ -1270,6 +1285,318 @@ def kb_register_backlink(name: str, from_page: str) -> str:
         raise ValueError(f"kb_register_backlink 拒收：{KB_PREFIX}{name} 不存在")
     _kb_add_link_records(full, f"{KB_LINK_IN}[[{from_page}]]")
     return f"OK {KB_PREFIX}{name} ← [[{from_page}]]"
+
+
+# ---- glossary (詞意查表) ----
+# One term → meaning table per category, stored as kb/glossary/<category>.
+# The unit is the entry, not the page. A new entry is a row on the staging
+# page and reaches the table when the row is moved; a change to an existing
+# entry (replace / merge / deprecate) rides the row as a marker line, or
+# stands alone for a retirement with no new entry. Callers are served the
+# table as it will be once every registered row and marker is carried out.
+KB_GLOSSARY_PREFIX = "kb/glossary/"
+KB_GLOSSARY_KIND = "glossary"
+KB_GLOSSARY_ALIAS_JOIN = "、"
+KB_GLOSSARY_TERM_FORBIDDEN = ("\n", " — ", "〔", "〕", "（同：", KB_GLOSSARY_ALIAS_JOIN)
+KB_GLOSSARY_INDEX_ROW_NOTE = "#glossary — 詞意查表"
+KB_GLOSSARY_ENTRY_RE = re.compile(r"^- (.+?)(?:（同：(.+?)）)? — (.*)$")
+KB_GLOSSARY_ROW_RE = re.compile(
+    r"^- \[\[kb/glossary/[^\]]+\]\] #glossary → (\S+) 〔(.+?)〕 — (.*)$")
+KB_GLOSSARY_ATTACHED_MARKER_RE = re.compile(
+    r"^  ⇒ 〔(.+?)〕 (replace|merge|deprecate) 〔(.+?)〕(?: — (.*))?$")
+KB_GLOSSARY_STANDALONE_MARKER_RE = re.compile(r"^  ⇒ deprecate 〔(.+?)〕 @ (\S+) — (.*)$")
+
+
+def _kb_glossary_full(index: str) -> str:
+    return f"{KB_GLOSSARY_PREFIX}{index}.md"
+
+
+def _kb_glossary_entries(index: str) -> list[dict]:
+    """The stored table of a category, in page order: {term, aliases, text}."""
+    entries = []
+    for line in (_page_text_or_none(_kb_glossary_full(index)) or "").split("\n"):
+        entry = KB_GLOSSARY_ENTRY_RE.match(line)
+        if entry:
+            aliases = entry.group(2).split(KB_GLOSSARY_ALIAS_JOIN) if entry.group(2) else []
+            entries.append({"term": entry.group(1), "aliases": aliases, "text": entry.group(3)})
+    return entries
+
+
+def _kb_glossary_entry_line(entry: dict) -> str:
+    aliases = (f"（同：{KB_GLOSSARY_ALIAS_JOIN.join(entry['aliases'])}）"
+               if entry["aliases"] else "")
+    return f"- {entry['term']}{aliases} — {entry['text']}"
+
+
+def _kb_glossary_position(entries: list[dict], term: str) -> int | None:
+    """Where the term (or an alias of it) sits in the table; case is ignored."""
+    wanted = term.casefold()
+    for position, entry in enumerate(entries):
+        if wanted in [n.casefold() for n in (entry["term"], *entry["aliases"])]:
+            return position
+    return None
+
+
+def _kb_glossary_staged_changes(names: set) -> list[dict]:
+    """Every glossary row and marker on the staging pages, oldest first:
+    {week_full, lines, index, term, text, key, target, reason}. `term` is
+    None for a standalone retirement; `key` is None for a plain new entry."""
+    changes = []
+    for week_full in sorted(n for n in names if n.startswith(KB_WEEK_PREFIX)):
+        for line in sb.read(week_full).decode("utf-8").split("\n"):
+            row = KB_GLOSSARY_ROW_RE.match(line)
+            if row:
+                changes.append({"week_full": week_full, "lines": [line], "index": row.group(1),
+                                "term": row.group(2), "text": row.group(3),
+                                "key": None, "target": None, "reason": ""})
+                continue
+            attached = KB_GLOSSARY_ATTACHED_MARKER_RE.match(line)
+            if attached:
+                last = changes[-1] if changes else None
+                if last and last["week_full"] == week_full and not last["key"] \
+                        and last["term"] == attached.group(1):
+                    last.update(key=attached.group(2), target=attached.group(3),
+                                reason=attached.group(4) or "")
+                    last["lines"].append(line)
+                continue
+            standalone = KB_GLOSSARY_STANDALONE_MARKER_RE.match(line)
+            if standalone:
+                changes.append({"week_full": week_full, "lines": [line],
+                                "index": standalone.group(2), "term": None, "text": "",
+                                "key": "deprecate", "target": standalone.group(1),
+                                "reason": standalone.group(3)})
+    return changes
+
+
+def _kb_glossary_apply_change_or_explain_refusal(entries: list[dict],
+                                                 change: dict) -> str | None:
+    """Carry the change out on `entries` in place and return None; when the
+    change does not fit the table, leave it untouched and return why."""
+    term, key, target = change["term"], change["key"], change["target"]
+    target_at = _kb_glossary_position(entries, target) if key else None
+    if key and target_at is None:
+        return f"〔{target}〕 不在這個分類的 glossary 裡（或已作廢、已併入別的詞）"
+    if not term:
+        del entries[target_at]
+        return None
+    term_at = _kb_glossary_position(entries, term)
+    if not key:
+        if term_at is not None:
+            return f"〔{term}〕 已存在；要改它就帶 merge_target 指向它"
+        entries.append({"term": term, "aliases": [], "text": change["text"]})
+        return None
+    if term_at is not None and term_at != target_at:
+        return f"〔{term}〕 已是這個分類裡另一條的詞或別名"
+    old = entries[target_at]
+    if key == "replace":
+        kept = [a for a in old["aliases"] if a.casefold() != term.casefold()]
+        entries[target_at] = {"term": term, "aliases": kept, "text": change["text"]}
+        return None
+    if term.casefold() == old["term"].casefold():
+        return f"{key} 不能指向自己；改同一個詞的詞意用 replace"
+    if key == "merge":
+        absorbed = [n for n in (old["term"], *old["aliases"]) if n.casefold() != term.casefold()]
+        entries[target_at] = {"term": term, "aliases": absorbed, "text": change["text"]}
+        return None
+    if term_at is not None:
+        return f"〔{term}〕 是 〔{old['term']}〕 的別名；要把它變成主要的詞用 merge"
+    del entries[target_at]
+    entries.append({"term": term, "aliases": [], "text": change["text"]})
+    return None
+
+
+def _kb_glossary_entries_with_staged_changes(index: str, staged: list[dict]) -> list[dict]:
+    """The category's table as callers see it: stored entries with every
+    registered change for that category applied in order."""
+    entries = _kb_glossary_entries(index)
+    for change in staged:
+        if change["index"] == index:
+            _kb_glossary_apply_change_or_explain_refusal(entries, change)
+    return entries
+
+
+def _kb_glossary_term_error(term) -> str | None:
+    if not isinstance(term, str) or not term.strip():
+        return "必填"
+    bad = [repr(piece) for piece in KB_GLOSSARY_TERM_FORBIDDEN if piece in term.strip()]
+    return f"不得含 {' '.join(bad)}" if bad else None
+
+
+def _kb_check_and_register_glossary_entry(index: str, term: str, text: str,
+                                          merge_target: dict | None, names: set) -> str:
+    """kb_write(kind=glossary): validate one entry (and the change it makes
+    to an existing one), then register it on this week's staging page."""
+    index = _kb_lower_index(index)
+    term = term.strip() if isinstance(term, str) else term
+    text = _lf(text).strip() if isinstance(text, str) else text
+    errors = []
+    index_error = _kb_index_error(index)
+    if index_error:
+        errors.append(f"index: glossary 必填，這個詞屬於哪個分類；{index_error}")
+    term_error = _kb_glossary_term_error(term)
+    if term_error:
+        errors.append(f"term: {term_error}")
+    if not isinstance(text, str) or not text or "\n" in text:
+        errors.append("text: 須為非空單行")
+    change = {"index": index, "term": term, "text": text, "key": None, "target": None,
+              "reason": ""}
+    if merge_target is not None:
+        keys = ([k for k in KB_MERGE_TARGET_KEYS if k in merge_target]
+                if isinstance(merge_target, dict) else [])
+        if len(keys) != 1 or [k for k in merge_target
+                              if k not in KB_MERGE_TARGET_KEYS + ("reason",)]:
+            errors.append("merge_target: 須為物件，只能有 replace / deprecate / merge 其中一個鍵（可加 reason）")
+        else:
+            reason = merge_target.get("reason")
+            reason = reason.strip() if isinstance(reason, str) else ""
+            target = merge_target[keys[0]]
+            if keys[0] == "merge" and merge_target.get("reason"):
+                errors.append("merge_target.reason: merge 不帶原因")
+            if keys[0] != "merge" and not reason:
+                errors.append(f"merge_target.reason: {keys[0]} 必填原因")
+            target_error = _kb_glossary_term_error(target)
+            if target_error:
+                errors.append(f"merge_target.{keys[0]}: 須為同一分類裡既有的詞；{target_error}")
+            else:
+                change.update(key=keys[0], target=target.strip(), reason=reason)
+    if not errors:
+        entries = _kb_glossary_entries_with_staged_changes(
+            index, _kb_glossary_staged_changes(names))
+        refusal = _kb_glossary_apply_change_or_explain_refusal(entries, change)
+        if refusal:
+            errors.append(("merge_target: " if change["key"] else "term: ") + refusal)
+    if errors:
+        raise ValueError("kb_write 拒收：\n" + "\n".join(f"- {e}" for e in errors))
+    rows = [f"- [[{_kb_glossary_full(index)[:-3]}]] #{KB_GLOSSARY_KIND} → {index} "
+            f"〔{term}〕 — {text}"]
+    if change["key"]:
+        marker = f"  ⇒ 〔{term}〕 {change['key']} 〔{change['target']}〕"
+        rows.append(f"{marker} — {change['reason']}" if change["reason"] else marker)
+    now = datetime.now().astimezone()
+    week = _kb_week_of(now)
+    week_full = f"{KB_WEEK_PREFIX}{week}.md"
+    _kb_append_lines(week_full, week_full in names, f"# {week} 待審\n\n", rows)
+    _kb_link_week_from_root_index(week, names)
+    _kb_append_lines(KB_LOG, KB_LOG in names, "# kb log\n\n",
+                     [f"- {now.strftime('%Y-%m-%d %H:%M%z')}  write({KB_GLOSSARY_KIND})  "
+                      f"{index} 〔{term}〕" + (f"  {rows[1].strip()[2:]}" if change["key"] else "")])
+    git_commit_async(f"kb_write {_kb_glossary_full(index)} (main)")
+    return (f"OK {_kb_glossary_full(index)[:-3]} 〔{term}〕"
+            + (" (+ merge_target)" if change["key"] else ""))
+
+
+def _kb_check_and_register_glossary_retirement(term: str, index: str, reason: str,
+                                               names: set) -> str:
+    """kb_deprecate(index=…): validate, then register the retirement of one
+    glossary entry on this week's staging page."""
+    index = _kb_lower_index(index)
+    term = (term or "").strip()
+    reason = (reason or "").strip()
+    errors = []
+    index_error = _kb_index_error(index)
+    if index_error:
+        errors.append(f"index: {index_error}")
+    term_error = _kb_glossary_term_error(term)
+    if term_error:
+        errors.append(f"name: 帶 index 時 name 是要作廢的詞；{term_error}")
+    if not reason:
+        errors.append("reason: 必填")
+    change = {"index": index, "term": None, "text": "", "key": "deprecate", "target": term,
+              "reason": reason}
+    if not errors:
+        entries = _kb_glossary_entries_with_staged_changes(
+            index, _kb_glossary_staged_changes(names))
+        refusal = _kb_glossary_apply_change_or_explain_refusal(entries, change)
+        if refusal:
+            errors.append(f"name: {refusal}")
+    if errors:
+        raise ValueError("kb_deprecate 拒收：\n" + "\n".join(f"- {e}" for e in errors))
+    now = datetime.now().astimezone()
+    week = _kb_week_of(now)
+    week_full = f"{KB_WEEK_PREFIX}{week}.md"
+    _kb_append_lines(week_full, week_full in names, f"# {week} 待審\n\n",
+                     [f"  ⇒ deprecate 〔{term}〕 @ {index} — {reason}"])
+    _kb_link_week_from_root_index(week, names)
+    _kb_append_lines(KB_LOG, KB_LOG in names, "# kb log\n\n",
+                     [f"- {now.strftime('%Y-%m-%d %H:%M%z')}  deprecate-proposed({KB_GLOSSARY_KIND})  "
+                      f"{index} 〔{term}〕  — {reason}"])
+    git_commit_async(f"kb_deprecate {_kb_glossary_full(index)} (main)")
+    return f"OK {_kb_glossary_full(index)[:-3]} 〔{term}〕"
+
+
+def kb_move_pending_glossary(index: str, term: str, final_index: str = "") -> str:
+    """Review side (internal endpoint): carry out the oldest staging row or
+    standalone retirement for `term` in category `index`, writing the table
+    of `final_index` (default: the same category), and drop it from the
+    staging page."""
+    index = _kb_lower_index(index)
+    final_index = _kb_lower_index(final_index or "") or index
+    term = (term or "").strip()
+    index_error = _kb_index_error(final_index)
+    if index_error:
+        raise ValueError(f"kb_move_pending_glossary 拒收：\n- final_index: {index_error}")
+    names = {f["name"] for f in sb.listing()}
+    change = next((c for c in _kb_glossary_staged_changes(names)
+                   if c["index"] == index
+                   and (c["term"] or c["target"]).casefold() == term.casefold()), None)
+    if not change:
+        raise ValueError(f"kb_move_pending_glossary 拒收：\n- {index} 〔{term}〕 沒有待審行,也沒有作廢標記")
+    entries = _kb_glossary_entries(final_index)
+    target_at = _kb_glossary_position(entries, change["target"]) if change["key"] else None
+    old_line = _kb_glossary_entry_line(entries[target_at]) if target_at is not None else ""
+    refusal = _kb_glossary_apply_change_or_explain_refusal(entries, change)
+    if refusal:
+        raise ValueError(f"kb_move_pending_glossary 拒收：\n- {final_index}: {refusal}"
+                         "；它前面若還有同一個詞的待審行就先搬那一行,否則請使用者改待審頁")
+    glossary_full = _kb_glossary_full(final_index)
+    index_row = f"- [[{glossary_full[:-3]}]] {KB_GLOSSARY_INDEX_ROW_NOTE}"
+    created = []
+    if entries:
+        created = _kb_create_index_and_parents(final_index, names)
+        sb.write(glossary_full, ("\n".join([f"# glossary｜{final_index}", ""]
+                                           + [_kb_glossary_entry_line(e) for e in entries])
+                                 + "\n").encode("utf-8"))
+        if index_row not in sb.read(_kb_index_full(final_index)).decode("utf-8").split("\n"):
+            _kb_append_lines(_kb_index_full(final_index), True, "", [index_row])
+    else:
+        sb.delete(glossary_full)
+        index_lines = sb.read(_kb_index_full(final_index)).decode("utf-8").split("\n")
+        if index_row in index_lines:
+            index_lines.remove(index_row)
+            sb.write(_kb_index_full(final_index), "\n".join(index_lines).encode("utf-8"))
+    kept = sb.read(change["week_full"]).decode("utf-8").split("\n")
+    for line in change["lines"]:
+        kept.remove(line)
+    _kb_save_week_page_or_remove_when_empty(change["week_full"], kept, names)
+    shown = change["term"] or change["target"]
+    action = change["key"] or "add"
+    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M%z")
+    _kb_append_lines(KB_LOG, KB_LOG in names, "# kb log\n\n",
+                     [f"- {stamp}  {action}({KB_GLOSSARY_KIND})  {final_index} 〔{shown}〕"
+                      + (f"  舊：{old_line[2:]}" if old_line else "")
+                      + (f"  — {change['reason']}" if change["reason"] else "")])
+    git_commit_async(f"kb_move_pending_glossary {glossary_full} (main)")
+    report = [f"OK {glossary_full[:-3]} 〔{shown}〕",
+              f"  {action}: {index} → {final_index}" if final_index != index else f"  {action}: {index}",
+              f"  entries: {len(entries)}"]
+    if created:
+        report.append("  created: " + ", ".join(c[:-3] for c in created))
+    return "\n".join(report)
+
+
+@mcp.tool
+def kb_glossary(index: str) -> str:
+    """Read the glossary (term → meaning table) of one kb category. See
+    readme(), 知識庫 section."""
+    index = _kb_lower_index(index)
+    index_error = _kb_index_error(index)
+    if index_error:
+        raise ValueError(f"kb_glossary 拒收：index {index_error}")
+    names = {f["name"] for f in sb.listing()}
+    entries = _kb_glossary_entries_with_staged_changes(index, _kb_glossary_staged_changes(names))
+    if not entries:
+        return f"(分類 {index} 沒有 glossary)"
+    return "\n".join([f"# glossary｜{index}"] + [_kb_glossary_entry_line(e) for e in entries])
 
 
 def _kb_above_and_below_separator(text: str) -> tuple[str, str]:
@@ -1331,8 +1658,9 @@ def kb_read_original(name: str) -> str:
 def kb_index() -> str:
     """The kb entry point: root index, existing categories, recently added
     pages. See readme(), 知識庫 section."""
-    names = sorted(f["name"] for f in sb.listing()
-                   if f["name"].startswith(KB_INDEX_PREFIX) and f["name"].endswith(".md"))
+    all_names = [f["name"] for f in sb.listing()]
+    names = sorted(n for n in all_names
+                   if n.startswith(KB_INDEX_PREFIX) and n.endswith(".md"))
     categories = [n[len(KB_INDEX_PREFIX):-3] for n in names
                   if not n.startswith(KB_WEEK_PREFIX) and n != KB_DEPRECATED_INDEX]
     gone = _kb_changes_registered_against_pages(set(names))
@@ -1342,15 +1670,26 @@ def kb_index() -> str:
             continue
         for line in (_page_text_or_none(n) or "").split("\n"):
             row = re.match(r"- \[\[kb/([^\]]+)\]\] ", line)
-            if row and row.group(1) not in gone:
+            if row and row.group(1) not in gone and not KB_GLOSSARY_ROW_RE.match(line):
                 recent.append(line)
+    staged = _kb_glossary_staged_changes(set(names))
+    glossary_sizes = {}
+    for index in ({n[len(KB_GLOSSARY_PREFIX):-3] for n in all_names
+                   if n.startswith(KB_GLOSSARY_PREFIX) and n.endswith(".md")}
+                  | {change["index"] for change in staged}):
+        size = len(_kb_glossary_entries_with_staged_changes(index, staged))
+        if size:
+            glossary_sizes[index] = size
+    categories = [f"{c}［glossary {glossary_sizes[c]} 條］" if c in glossary_sizes else c
+                  for c in sorted(set(categories) | set(glossary_sizes))]
     root = [line for line in (_page_text_or_none(KB_ROOT_INDEX) or "(kb/index 不存在)").split("\n")
             if not line.startswith(f"- [[{KB_WEEK_PREFIX}")]
     return "\n".join([
         f"{README_VERSION_LABEL}{_readme_text_and_version()[1]}（和你讀到的不同就重新呼叫 readme()）",
         f"=== {KB_ROOT_INDEX[:-3]} ===",
         "\n".join(root),
-        "=== 現有分類（分類路徑；對應頁是 kb/index/<分類>；寫入時知識頁填在 summaries[].index、source 頁填 index）===",
+        "=== 現有分類（分類路徑；對應頁是 kb/index/<分類>；寫入時知識頁填在 summaries[].index、source 頁填 index；"
+        "［glossary N 條］= 這個分類有詞意查表，kb_glossary(<分類>) 讀）===",
         "\n".join(categories) or "(尚無分類)",
         "=== 近期新增的頁（分類頁上還看不到，找知識時這裡也要比對；→ 後面是它的分類）===",
         "\n".join(recent) or "(沒有)",
@@ -1730,6 +2069,7 @@ class BearerCheck(BaseHTTPMiddleware):
 INTERNAL_OPERATIONS = {
     "kb_register_backlink": kb_register_backlink,
     "kb_move_pending_to_index": kb_move_pending_to_index,
+    "kb_move_pending_glossary": kb_move_pending_glossary,
     "kb_create_index": kb_create_index,
 }
 

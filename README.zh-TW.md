@@ -35,6 +35,9 @@ Karpathy 式 [LLM wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c1
 和 gist 不同的有兩點。總結與原文分開讀,AI 只在需要時才付原文的 token。完整性(index 行、雙向連結、作廢的頁)
 由工具在寫入當下保證,所以沒有另外的 lint。
 
+另外多一樣:每個分類可以有一張 **glossary**(詞 → 詞意的查表,用 `kb_glossary` 讀)。它的單位是詞條不是頁;
+新增、取代、併成別名、作廢都走同一組寫入工具。
+
 ## 目錄
 
 | 路徑 | 內容 | 放到哪 |

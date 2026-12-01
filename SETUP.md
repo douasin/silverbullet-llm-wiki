@@ -143,6 +143,11 @@ real kb starts empty.
 6. Change one character of the manual page → a `kb_write` carrying the old version is refused; after `readme()`
    it succeeds.
 7. `POST /<wrong secret>/internal/kb_create_index` → 404.
+8. Glossary: `kb_write(kind="glossary", index, term, text)` → `kb_glossary(index)` returns the entry at once and
+   `kb_index` marks the category `［glossary 1 條］`. The same term again (any letter case) → refused. Write it
+   again with `merge_target` `replace` → the meaning changes. Run the review script → the page
+   `kb/glossary/<category>` exists, the category page has its `#glossary` row, and `kb_glossary` returns the
+   same table as before the review.
 
 ## 9. Hand-over
 

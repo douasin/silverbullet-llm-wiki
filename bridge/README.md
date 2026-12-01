@@ -209,6 +209,7 @@ router 轉到反向代理的 port 即可,其餘相同。)
 | `kb_index()` | 一次回手冊版本、`kb/index` 根 index、現有分類清單、近期新增的頁,session 開頭呼叫 |
 | `kb_read(name)` | 讀知識頁分隔線以上(總結段) |
 | `kb_read_original(name)` | 讀知識頁分隔線以下(原文或來源 link) |
+| `kb_glossary(index)` | 讀一個分類的詞意查表(詞 → 詞意) |
 | `kb_write(name, kind, summaries, source, original, reasoning, index, merge_target, readme)` | 寫一頁知識並登記進待審頁,見下節 |
 | `kb_deprecate(name, reason, readme)` | 提議作廢一頁既有知識,登記進待審頁 |
 | `kb_append_index_tags(index, tags)` | 既有分類補路由 #tag(小類行與祖先行),讀端 AI 徵得使用者許可後用 |
@@ -219,6 +220,7 @@ router 轉到反向代理的 port 即可,其餘相同。)
 |---|---|
 | `kb_move_pending_to_index` `{"name", "final_index_by_proposed"}` | 週審:把待審行搬進分類 index,缺的 index 連祖先一起建,行上的 #tag append 到 index 行,並執行該頁登記的取代/作廢/合併 |
 | `kb_create_index` `{"index"}` | 建分類 index 與缺的祖先,單獨開分類用 |
+| `kb_move_pending_glossary` `{"index", "term", "final_index"}` | 週審:執行一筆 glossary 待審變更,寫進該分類的詞意查表 |
 | `kb_register_backlink` `{"name", "from_page"}` | kb-audio 寫首頁連結後登記 `被連` |
 
 ## 知識庫(kb/)
@@ -353,6 +355,27 @@ tag `#<kind>`;`kb/log` 的 `write(<kind>)`。
   target)、`被連：[[頁]]`(引用它的頁,含首頁 `[[index]]`)。kb_write 同時寫兩端;搬行把 `登記於：week/…` 換成分類;
   retire / merge 只靠這些記錄找 index 行與引用處,**不掃描空間**。`kb_read` / `kb_read_original` 不回這段;對
   `kb/deprecated/` 下的頁拒讀並附狀態與原因(replaced 附新 id)。
+- **glossary(詞意查表)**:每個分類一張「詞 → 詞意」的表,存成 `kb/glossary/<分類路徑>`;單位是詞條不是頁,沒有總結、
+  原文、連結記錄。頁的長相是 `# glossary｜<分類>` 加每條一行 `- <詞>（同：<別名>、…） — <詞意>`(沒有別名就沒有括號)。
+  詞的比對不分大小寫,別名也算;詞不得含換行、` — `、`〔`、`〕`、`（同：`、`、`。
+  - 寫:`kb_write(kind="glossary", index, term, text, merge_target?)` 只登記,在呼叫當天那一週的待審頁加一行
+    `- [[kb/glossary/<分類>]] #glossary → <分類> 〔<詞>〕 — <詞意>`;帶 `merge_target` 時下一行是
+    `  ⇒ 〔<新詞>〕 <replace|merge|deprecate> 〔<舊詞>〕 — <原因>`(merge 沒有原因)。沒有新詞的作廢是
+    `kb_deprecate(name=<詞>, index=<分類>, reason)`,登記成 `  ⇒ deprecate 〔<詞>〕 @ <分類> — <原因>`。
+    入參檢查之外,還會把這筆變更套在「已入庫的表 + 該分類所有待審變更」上試一次
+    (`_kb_glossary_apply_change_or_explain_refusal`),套不上就拒收(詞已存在、指的詞不在、指向自己…)。
+  - 各種變更對表的作用:新增=加在表尾;replace=被指那一條換成新詞與新詞意,別名留著(扣掉與新詞同名的);
+    merge=被指那一條的詞與別名都成為新詞的別名;deprecate=被指那一條移除(帶新詞時新詞加在表尾)。
+  - 讀:`kb_glossary(index)` 回「已入庫的表依序套上該分類所有待審變更」的結果
+    (`_kb_glossary_entries_with_staged_changes`),所以呼叫端寫了就讀得到,和審過沒有無關。`kb_index` 的分類清單
+    對有詞條的分類標 `［glossary N 條］`,條數同樣照套完的算;還沒有分類頁、只有待審詞條的分類也會列出來。
+    glossary 的待審行不列進「近期新增的頁」。
+  - 審:`POST …/internal/kb_move_pending_glossary` `{"index", "term", "final_index"?}` 執行該分類裡這個詞最舊的一筆
+    待審變更(`term` 是新詞;純作廢時是被作廢的詞),寫進 `final_index`(預設同分類)的表並從待審頁拿掉那幾行。
+    表從無到有時建分類頁(連祖先)並在分類頁加一行 `- [[kb/glossary/<分類>]] #glossary — 詞意查表`;表變空時刪掉
+    glossary 頁與那一行。套不上已入庫的表就回 400(例:先搬了相依的後一筆);同一個詞有多筆待審時照登記順序一筆一筆搬。
+    `kb/log` 記 `add|replace|merge|deprecate(glossary)`,replace/merge/deprecate 附被動到那一條的舊內容與原因。
+    審核時要改詞意或分類:直接改待審頁那一行,或用 `final_index` 改放。
 - 字面常數在 `server.py`:`KB_SEPARATOR`、`KB_SUMMARY_HEADING`、`KB_REASONING_HEADING`、
   `KB_KIND_LINE`、`KB_KINDS`,讀寫共用。
 
