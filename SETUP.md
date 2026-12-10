@@ -125,19 +125,27 @@ the phone, confirm a single tap no longer opens the keyboard.
    `{"host": "<NAS-IP>", "port": 22, "user": "<login>", "password": "<password>"}`, and put its absolute path
    in the `NAS_CREDENTIALS` entry of the `env` block. Verify: `python ~/.claude/skills/silverbullet/sb_backup.py`
    (with the env set) writes `~/silverbullet_backups/silverbullet-<date>.tar.gz`.
-7. Verify: `echo '{}' | python claude/kb_session_start.py` (with the env set) prints JSON whose
-   `additionalContext` holds the `kb_index` text. HUMAN: open a new session and confirm the index is in context.
+7. Verify: `echo '{"cwd": "/tmp/check"}' | python claude/kb_session_start.py` (with the env set) prints JSON
+   whose `additionalContext` holds a `session_id` line and the `kb_index` text. HUMAN: open a new session and
+   confirm both are in context.
 
 ## 8. Knowledge base acceptance
 
 Run these on the fresh install, in a test category, then delete everything under `kb/` through `/.fs` so the
-real kb starts empty.
+real kb starts empty. Every tool but `readme` and `get_session_id` takes `session_id`: call
+`get_session_id(directory=<a test directory>)` once and pass its id in every call below.
+
+0. A tool called without `session_id` → refused, and the refusal names `get_session_id`.
 
 1. `kb_write` a page → `kb_index` lists it under recently added → `kb_read` returns the summary,
    `kb_read_original` the original.
 2. Same name again → refused. Bad name, tag with a space, decision without reasoning → each refused with the reason.
-3. Write a page that replaces it → `kb_read` on the old page is refused and names the new one, before any review.
-4. Write a page that merges another → `kb_read_original` on the new page contains both originals.
+3. Write a page that replaces it without `kb_read_original` on its source page first → refused, naming the page
+   to read. Read it, write again with a new source page → accepted; `kb_read` on the old page is refused and
+   names the new one, before any review. The reply also tells you to retire the old source page: until
+   `kb_deprecate(name=<old source page>, reason=<new page name>)` is done, every other tool refuses this id.
+4. Write a page that merges another → `kb_read_original` on the new page contains both originals. `merge` also
+   takes a list of pages.
 5. Run `tools/review_move_all.py` (env `SILVERBULLET_MCP_URL`) → rows appear on the category page, recently
    added is empty, the weekly staging page is gone, the replaced page is listed in `kb/index/deprecated`.
 6. Change one character of the manual page → a `kb_write` carrying the old version is refused; after `readme()`

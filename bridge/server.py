@@ -23,12 +23,15 @@ Env vars:
   MCP_BEARER_TOKEN  optional second factor (see above)
   PORT              listen port (default 8008)
 """
+import contextvars
 import hashlib
 import hmac
 import html
+import json
 import mimetypes
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -41,6 +44,7 @@ import httpx
 import markdown
 import uvicorn
 from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_context
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
@@ -73,7 +77,7 @@ LOG_LEVEL = os.environ.get("LOG_LEVEL", "info")
 SPACE_DIR = os.environ.get("SPACE_DIR", "/space")
 HISTORY_DIR = os.environ.get("HISTORY_DIR", "/history")
 GIT_SWEEP_SECONDS = int(os.environ.get("GIT_SWEEP_SECONDS", "600"))
-BUILD_TAG = "2026-11-18 (glossary: one term table per category)"
+BUILD_TAG = "2026-12-11 (session id on every tool, old source owed after replace, kb_search)"
 # pages under this prefix are user-archived: AI tools must not read or write
 # them without the user's explicit permission (allow_archived=true)
 ARCHIVE_PREFIX = "Archive/"
@@ -251,10 +255,85 @@ def readme() -> str:
     return f"{README_VERSION_LABEL}{version}\n\n{text}"
 
 
+# ---- callers and what they owe ----
+# A caller is known by the session id get_session_id hands out for its
+# working directory: one id per directory, one shared id for callers that
+# have none. Every other tool but readme takes the id. A caller that replaced
+# the last knowledge page of a source page owes the retirement of that source
+# page; until it is done the id is refused everywhere except the tools that
+# clear it. The state lives outside the space, next to the page history.
+SESSIONS_FILE = os.path.join(HISTORY_DIR, "sessions.json")
+SESSION_ID_LABEL = "session_id："
+TOOLS_OPEN_WHILE_OLD_SOURCE_IS_OWED = ("kb_read_original", "kb_deprecate")
+# clients (by the name they give when connecting) that always work in a
+# directory, so they may not ask for the shared id
+CLIENTS_WITH_A_DIRECTORY = ("claude-code",)
+CALLER_SESSION_ID = contextvars.ContextVar("caller_session_id", default="")
+_sessions_lock = threading.Lock()
+
+
+def _sessions() -> dict:
+    """{"ids": {directory: session id},
+        "old_sources_owed": {session id: [{"old_source", "new_page"}]},
+        "originals_read": {session id: {kb page name: hash of what was read}}}"""
+    if not os.path.exists(SESSIONS_FILE):
+        return {"ids": {}, "old_sources_owed": {}, "originals_read": {}}
+    with open(SESSIONS_FILE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _change_sessions_and_save(change):
+    """Run change(state) on the stored state, save it, return what change returned."""
+    with _sessions_lock:
+        state = _sessions()
+        result = change(state)
+        with open(SESSIONS_FILE + ".new", "w", encoding="utf-8", newline="\n") as f:
+            json.dump(state, f, ensure_ascii=False, indent=1)
+        os.replace(SESSIONS_FILE + ".new", SESSIONS_FILE)
+        return result
+
+
+def _raise_when_session_is_unknown_or_owes_and_note_caller(tool: str, session_id: str):
+    session_id = (session_id or "").strip()
+    state = _sessions()
+    if not session_id or session_id not in state["ids"].values():
+        raise ValueError(
+            f"{tool} 拒收：session_id 沒帶，或橋不認得這個 id。先呼叫 "
+            "get_session_id(directory=\"<你的工作目錄>\")（沒有工作目錄就不帶 directory），"
+            "之後每次呼叫工具都帶它回的 id。")
+    owed = state["old_sources_owed"].get(session_id) or []
+    if owed and tool not in TOOLS_OPEN_WHILE_OLD_SOURCE_IS_OWED:
+        raise ValueError(
+            f"{tool} 拒收：這個 session_id 取代了知識頁，舊 source 頁還沒作廢。清完之前只收 "
+            "readme、get_session_id、" + "、".join(TOOLS_OPEN_WHILE_OLD_SOURCE_IS_OWED)
+            + "。還沒清的：\n"
+            + "\n".join(f"- kb/{o['old_source']}（它的知識頁已由 kb/{o['new_page']} 取代）"
+                        for o in owed)
+            + "\n清法：readme()「動作:作廢舊 source 頁」。這不是你這個對話造成的時候，"
+              "把上面的清單報給使用者。")
+    CALLER_SESSION_ID.set(session_id)
+
+
+def _caller_label() -> str:
+    """How the caller of the running tool is named in the history and the kb log."""
+    return f"main @{CALLER_SESSION_ID.get()}"
+
+
 @mcp.tool
-def list_pages(prefix: str = "") -> str:
+def get_session_id(directory: str = "") -> str:
+    """Get the session id every other tool takes. See readme()."""
+    key = (directory or "").strip().replace("\\", "/").rstrip("/").casefold()
+    if not key and get_context().session.client_params.clientInfo.name in CLIENTS_WITH_A_DIRECTORY:
+        raise ValueError("get_session_id 拒收：你有工作目錄，directory 帶它的完整路徑。")
+    return SESSION_ID_LABEL + _change_sessions_and_save(
+        lambda state: state["ids"].setdefault(key, secrets.token_hex(4)))
+
+
+@mcp.tool
+def list_pages(prefix: str = "", session_id: str = "") -> str:
     """List pages (and attachments) in the space, optionally filtered by
     path prefix. Returns one "size  name" line per file."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("list_pages", session_id)
     lines = []
     for f in sorted(sb.listing(), key=lambda x: x["name"]):
         name = f["name"]
@@ -271,11 +350,12 @@ def list_pages(prefix: str = "") -> str:
 
 
 @mcp.tool
-def read_page(path: str, allow_archived: bool = False) -> str:
+def read_page(path: str, allow_archived: bool = False, session_id: str = "") -> str:
     """Read the full content of a page. `path` example:
     "Projects/Notes" (no .md needed). Pages under Archive/ are
     user-archived: reading them requires the user's explicit permission
     in this conversation, then pass allow_archived=true."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("read_page", session_id)
     full = norm(path)
     _check_archive(full, allow_archived)
     data = sb.read(full)
@@ -287,11 +367,13 @@ def read_page(path: str, allow_archived: bool = False) -> str:
 
 
 @mcp.tool
-def write_page(path: str, content: str, allow_archived: bool = False) -> str:
+def write_page(path: str, content: str, allow_archived: bool = False,
+               session_id: str = "") -> str:
     """Create or REPLACE a page with `content` (full page text).
     To edit, read_page first, modify, then write back the whole text.
     Writing under Archive/ requires the user's explicit permission
     (then pass allow_archived=true)."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("write_page", session_id)
     full = norm(path)
     _check_archive(full, allow_archived)
     body = content.encode("utf-8")
@@ -300,26 +382,28 @@ def write_page(path: str, content: str, allow_archived: bool = False) -> str:
     if sizes.get(full) != len(body):
         raise RuntimeError(f"wrote {full} but verification failed "
                            "(size mismatch in listing)")
-    git_commit_async(f"write_page {full} (main)")
+    git_commit_async(f"write_page {full} ({_caller_label()})")
     return f"OK {full} ({len(body)} bytes, verified)"
 
 
 @mcp.tool
-def delete_page(path: str, allow_archived: bool = False) -> str:
+def delete_page(path: str, allow_archived: bool = False, session_id: str = "") -> str:
     """Delete a page. Irreversible — confirm with the user before calling
     this on anything they did not explicitly ask to delete. Archived pages
     (Archive/) additionally require allow_archived=true after permission."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("delete_page", session_id)
     full = norm(path)
     _check_archive(full, allow_archived)
     sb.delete(full)
-    git_commit_async(f"delete_page {full} (main)")
+    git_commit_async(f"delete_page {full} ({_caller_label()})")
     return f"deleted {full}"
 
 
 @mcp.tool
-def page_history(path: str, limit: int = 20) -> str:
+def page_history(path: str, limit: int = 20, session_id: str = "") -> str:
     """List the change history of a page: one "rev  date  action" line per
     revision, newest first. Use the rev with page_diff / restore_page."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("page_history", session_id)
     _require_git()
     full = norm(path)
     out = _git("log", f"-{int(limit)}", "--pretty=format:%h  %ad  %s",
@@ -328,9 +412,11 @@ def page_history(path: str, limit: int = 20) -> str:
 
 
 @mcp.tool
-def page_diff(path: str, rev: str, allow_archived: bool = False) -> str:
+def page_diff(path: str, rev: str, allow_archived: bool = False,
+              session_id: str = "") -> str:
     """Show what changed between revision `rev` (from page_history) and the
     page as it is now."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("page_diff", session_id)
     _require_git()
     full = norm(path)
     _check_archive(full, allow_archived)
@@ -341,10 +427,12 @@ def page_diff(path: str, rev: str, allow_archived: bool = False) -> str:
 
 
 @mcp.tool
-def restore_page(path: str, rev: str, allow_archived: bool = False) -> str:
+def restore_page(path: str, rev: str, allow_archived: bool = False,
+                 session_id: str = "") -> str:
     """Restore a page to its content at revision `rev` (from page_history).
     Writes through the normal API so SilverBullet reindexes immediately;
     the restore itself is recorded in history, so it can be undone."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("restore_page", session_id)
     _require_git()
     full = norm(path)
     _check_archive(full, allow_archived)
@@ -357,7 +445,7 @@ def restore_page(path: str, rev: str, allow_archived: bool = False) -> str:
     if sizes.get(full) != len(body):
         raise RuntimeError(f"restored {full} but verification failed "
                            "(size mismatch in listing)")
-    git_commit_async(f"restore_page {full} @ {rev} (main)")
+    git_commit_async(f"restore_page {full} @ {rev} ({_caller_label()})")
     return f"OK restored {full} to {rev} ({len(body)} bytes, verified)"
 
 
@@ -375,8 +463,9 @@ def restore_page(path: str, rev: str, allow_archived: bool = False) -> str:
 # above the separator. Routing hints are plain #tags at the end of the
 # link lines in the index pages: a category's own line carries its pages'
 # tags, each ancestor's line carries the names of its child categories;
-# they ride the staging line and are appended when the line is moved, or
-# via kb_append_index_tags.
+# they ride the staging line and are appended when the line is moved.
+# Changes to the tags of an existing line (kb_change_index_tags) are staged
+# on the staging page too and carried out by kb_move_pending_tags.
 # Every tool validates the input shape, then writes and logs; nothing is
 # verified or checked afterwards.
 KB_PREFIX = "kb/"
@@ -712,6 +801,16 @@ def _kb_retire(target: str, status: str, reason: str, new_name: str | None,
             f"  referrers updated: {len(_kb_referrer_pages(records, exclude={full}))}"]
 
 
+def _kb_originals_under_headings(originals: list[tuple[str, str]]) -> str:
+    """Each (page name, original) under its own 原文｜<name> heading, in the
+    order given; a page with no original of its own gets no heading, and an
+    original that already sits under such headings keeps them as they are."""
+    return "\n".join(
+        f"{original.strip(chr(10))}\n" if original.lstrip("\n").startswith(KB_ORIGINAL_HEADING)
+        else f"{KB_ORIGINAL_HEADING}{name}\n{original.strip(chr(10))}\n"
+        for name, original in originals if original.strip())
+
+
 def _kb_merge(target: str, new_name: str, names: set) -> list[str]:
     """merge: the new page keeps its summaries / reasoning and gains both
     originals (each under 原文｜<id>) and the old page's link records; the
@@ -724,8 +823,7 @@ def _kb_merge(target: str, new_name: str, names: set) -> list[str]:
     above_n, _, below_n = body_n.partition(f"\n{KB_SEPARATOR}\n")
     _, _, below_t = body_t.partition(f"\n{KB_SEPARATOR}\n")
     merged_body = (f"{above_n.rstrip(chr(10))}\n{KB_SEPARATOR}\n"
-                   f"{KB_ORIGINAL_HEADING}{new_name}\n{below_n.strip(chr(10))}\n\n"
-                   f"{KB_ORIGINAL_HEADING}{target}\n{below_t.strip(chr(10))}\n")
+                   + _kb_originals_under_headings([(new_name, below_n), (target, below_t)]))
     link_to_target = f"{KB_LINK_OUT}[[{KB_PREFIX}{target}]]"
     link_from_new = f"{KB_LINK_IN}[[{KB_PREFIX}{new_name}]]"
     merged_records = [r for r in records_n if r != link_to_target]
@@ -742,17 +840,74 @@ def _kb_merge(target: str, new_name: str, names: set) -> list[str]:
             f"  referrers updated: {len(referrers)}"]
 
 
+def _kb_merge_target_pages(merge_target: dict) -> tuple[str, list]:
+    """(key, the pages it names). Only merge may name several, as a list."""
+    key = next(k for k in KB_MERGE_TARGET_KEYS if k in merge_target)
+    target = merge_target[key]
+    return key, target if key == "merge" and isinstance(target, list) else [target]
+
+
+def _kb_source_page_behind(text: str) -> str | None:
+    """Name of the source page a knowledge page keeps its original on."""
+    _, below = _kb_above_and_below_separator(text)
+    linked = re.match(r"原文：\[\[kb/([^\]]+)\]\]", below.strip())
+    return linked.group(1) if linked else None
+
+
+def _kb_hash_of_page_as_read(text: str) -> str:
+    """Changes when the page's content does; link records do not count."""
+    return hashlib.sha256(_kb_split_links(text)[0].encode("utf-8")).hexdigest()[:16]
+
+
+def _kb_merge_target_page_error(key: str, target, name: str, kind: str, summaries: list,
+                                names: set) -> list[str]:
+    """Checks on one page a proposed change names."""
+    if not isinstance(target, str) or target.startswith(KB_PREFIX) \
+            or not KB_NAME_RE.match(target):
+        return [f"merge_target.{key}: 須為現有知識 id（不含 kb/）"]
+    if target == name:
+        return [f"merge_target.{key}: 不能指向自己"]
+    if _kb_full(target) not in names:
+        return [f"merge_target.{key}: {KB_PREFIX}{target} 不存在（或已廢止）"]
+    change = _kb_changes_registered_against_pages(names).get(target)
+    if change:
+        return [f"merge_target.{key}: {_kb_gone_note(target, *change)}，不能再指向它"]
+    text = sb.read(_kb_full(target)).decode("utf-8")
+    target_kind = _kb_page_kind(text)
+    if not target_kind:
+        return [f"merge_target.{key}: {KB_PREFIX}{target} 是 source 頁，不能改動"]
+    if key == "deprecate":
+        return []
+    errors = []
+    if target_kind != kind:
+        errors.append(f"merge_target.{key}: 型態不同（{target_kind} ≠ {kind}），"
+                      "只有同型態能 replace / merge")
+    _, records = _kb_split_links(text)
+    target_categories = set(_kb_page_categories(target, records))
+    mine = {item.get("index") for item in summaries if isinstance(item, dict)}
+    if target_categories != mine:
+        errors.append(f"merge_target.{key}: 分類不同（{', '.join(sorted(target_categories))} ≠ "
+                      f"{', '.join(sorted(str(m) for m in mine))}），"
+                      "同分類才叫 replace / merge")
+    holder = _kb_source_page_behind(text) or target
+    holder_text = _page_text_or_none(_kb_full(holder))
+    read = _sessions()["originals_read"].get(CALLER_SESSION_ID.get(), {}).get(holder)
+    if holder_text is not None and read != _kb_hash_of_page_as_read(holder_text):
+        errors.append(f"merge_target.{key}: 你還沒讀過 {KB_PREFIX}{target} 現在的原文，"
+                      f"先 kb_read_original(name=\"{holder}\") 讀完再寫")
+    return errors
+
+
 def _kb_merge_target_error(merge_target, name: str, kind: str, summaries: list,
                            names: set) -> list[str]:
-    """Format and compatibility checks for a proposed change to an existing page."""
+    """Format and compatibility checks for a proposed change to existing pages."""
     if not isinstance(merge_target, dict):
         return ["merge_target: 須為物件，如 {\"replace\": \"<知識 id>\", \"reason\": \"…\"}"]
     keys = [k for k in KB_MERGE_TARGET_KEYS if k in merge_target]
     extra = [k for k in merge_target if k not in KB_MERGE_TARGET_KEYS + ("reason",)]
     if len(keys) != 1 or extra:
         return [f"merge_target: 只能有 replace / deprecate / merge 其中一個鍵（可加 reason）"]
-    key = keys[0]
-    target = merge_target[key]
+    key, targets = _kb_merge_target_pages(merge_target)
     reason = (merge_target.get("reason") or "").strip() if isinstance(
         merge_target.get("reason"), str) else ""
     errors = []
@@ -762,37 +917,35 @@ def _kb_merge_target_error(merge_target, name: str, kind: str, summaries: list,
         errors.append(f"merge_target.reason: {key} 必填原因")
     if kind == "source":
         return errors + ["merge_target: source 頁不能提修改建議"]
-    if not isinstance(target, str) or target.startswith(KB_PREFIX) \
-            or not KB_NAME_RE.match(target):
-        return errors + [f"merge_target.{key}: 須為現有知識 id（不含 kb/）"]
-    if target == name:
-        return errors + [f"merge_target.{key}: 不能指向自己"]
-    if _kb_full(target) not in names:
-        return errors + [f"merge_target.{key}: {KB_PREFIX}{target} 不存在（或已廢止）"]
-    change = _kb_changes_registered_against_pages(names).get(target)
-    if change:
-        return errors + [f"merge_target.{key}: {_kb_gone_note(target, *change)}，不能再指向它"]
-    text = sb.read(_kb_full(target)).decode("utf-8")
-    target_kind = _kb_page_kind(text)
-    if not target_kind:
-        return errors + [f"merge_target.{key}: {KB_PREFIX}{target} 是 source 頁，不能改動"]
-    if key in ("replace", "merge") and target_kind != kind:
-        errors.append(f"merge_target.{key}: 型態不同（{target_kind} ≠ {kind}），"
-                      "只有同型態能 replace / merge")
-    if key in ("replace", "merge"):
-        _, records = _kb_split_links(text)
-        target_categories = set(_kb_page_categories(target, records))
-        mine = {item.get("index") for item in summaries if isinstance(item, dict)}
-        if target_categories != mine:
-            errors.append(f"merge_target.{key}: 分類不同（{', '.join(sorted(target_categories))} ≠ "
-                          f"{', '.join(sorted(str(m) for m in mine))}），"
-                          "同分類才叫 replace / merge")
+    if not targets:
+        return errors + ["merge_target.merge: 至少要指一頁"]
+    if len({str(t) for t in targets}) != len(targets):
+        return errors + ["merge_target.merge: 同一頁不能指兩次"]
+    for target in targets:
+        errors += _kb_merge_target_page_error(key, target, name, kind, summaries, names)
     return errors
+
+
+def _kb_old_source_left_without_pages(target: str, new_source: str, names: set) -> str | None:
+    """Name of the source page behind kb/<target> when replacing that page
+    with one that has `new_source` leaves no knowledge page on it; None when
+    the page has no source page, keeps the same one, or others still use it."""
+    old_source = _kb_source_page_behind(sb.read(_kb_full(target)).decode("utf-8"))
+    gone = _kb_changes_registered_against_pages(names)
+    if not old_source or old_source == new_source or old_source in gone \
+            or _kb_full(old_source) not in names:
+        return None
+    _, records = _kb_split_links(sb.read(_kb_full(old_source)).decode("utf-8"))
+    others = [page for page in _kb_referrer_pages(
+                  [r for r in records if r.startswith(KB_LINK_IN)], exclude={_kb_full(target)})
+              if page.startswith(KB_PREFIX) and page in names
+              and page[len(KB_PREFIX):-3] not in gone]
+    return None if others else old_source
 
 
 def _kb_check(name: str, kind: str, summaries: list, source: dict,
               original: str, reasoning: str, file: str, index: str,
-              names: set) -> list[str]:
+              names: set, source_optional: bool) -> list[str]:
     errors = []
     if name.startswith(KB_PREFIX):
         errors.append(f"name: 不含 kb/ 前綴，請傳 {name[len(KB_PREFIX):]}")
@@ -835,7 +988,7 @@ def _kb_check(name: str, kind: str, summaries: list, source: dict,
     if name.endswith("_source"):
         errors.append(f"name: {kind} 不得以 _source 結尾")
     if original:
-        errors.append(f"original: {kind} 不得帶，外部原文放 source.original")
+        errors.append(f"original: {kind} 不得帶，原文先用 kind=source 寫成 source 頁")
     if kind == "decision" and not reasoning.strip():
         errors.append("reasoning: decision 必填非空（為何這樣定、否決了什麼）")
     if kind != "decision" and reasoning:
@@ -861,6 +1014,8 @@ def _kb_check(name: str, kind: str, summaries: list, source: dict,
                       if isinstance(item, dict) else None)
         if tags_error:
             errors.append(f"{label}.tags: {tags_error}")
+    if not source and source_optional:
+        return errors
     stype = source.get("type")
     if stype == "page":
         page = source.get("page")
@@ -870,10 +1025,6 @@ def _kb_check(name: str, kind: str, summaries: list, source: dict,
             errors.append("source.page: 不得指向 kb/、Archive/、Library/")
         elif norm(page) not in names:
             errors.append(f"source.page: {page} 不存在")
-    elif stype == "text":
-        text = source.get("original")
-        if not isinstance(text, str) or not text.strip():
-            errors.append("source.original: 必填非空")
     elif stype == "source":
         source_name = source.get("name")
         if not isinstance(source_name, str) \
@@ -883,7 +1034,9 @@ def _kb_check(name: str, kind: str, summaries: list, source: dict,
             errors.append(f"source.name: {KB_PREFIX}{source_name} 不存在，"
                           "先用 kind=source 寫入")
     else:
-        errors.append("source.type: 須為 page、text 或 source")
+        errors.append("source.type: 須為 page 或 source；原文不放在知識頁裡，先用 kind=source "
+                      "寫成 source 頁（既有的檔案送 api/source），再以 "
+                      '{"type": "source", "name": "<source 頁 name>"} 連回')
     return errors
 
 
@@ -896,14 +1049,14 @@ def _kb_knowledge_page(name: str, kind: str, summaries: list, source: dict,
     if reasoning:
         lines += [KB_REASONING_HEADING, reasoning.strip("\n"), ""]
     lines += [KB_SEPARATOR, ""]
+    if not source:
+        return "\n".join(lines) + "\n"
     if source["type"] == "page":
         full = norm(source["page"])
         link = full[:-3] if full.endswith(".md") else full
         lines.append(f"來源：[[{link}]]")
-    elif source["type"] == "source":
-        lines.append(f"原文：[[{KB_PREFIX}{source['name']}]]")
     else:
-        lines.append(_lf(source["original"]).strip("\n"))
+        lines.append(f"原文：[[{KB_PREFIX}{source['name']}]]")
     return "\n".join(lines) + "\n"
 
 
@@ -919,9 +1072,10 @@ def kb_write(name: str = "", kind: str = "", summaries: list[dict] | None = None
              source: dict | None = None, original: str = "",
              reasoning: str = "", file: str = "", index: str = "",
              merge_target: dict | None = None, readme: str = "",
-             term: str = "", text: str = "") -> str:
+             term: str = "", text: str = "", session_id: str = "") -> str:
     """Write ONE kb page or ONE glossary entry. Parameters and procedure:
-    readme(), 知識庫 section."""
+    readme()."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("kb_write", session_id)
     _raise_when_readme_version_is_not_current("kb_write", readme)
     if kind == KB_GLOSSARY_KIND:
         given = [label for label, value in (("name", name), ("summaries", summaries),
@@ -947,7 +1101,8 @@ def kb_write(name: str = "", kind: str = "", summaries: list[dict] | None = None
     file = (file or "").strip()
     index = _kb_lower_index(index or "")
     errors = _kb_check(name, kind, summaries, source, original, reasoning,
-                       file, index, names)
+                       file, index, names,
+                       isinstance(merge_target, dict) and "merge" in merge_target)
     if merge_target is not None and not errors:
         errors += _kb_merge_target_error(merge_target, name, kind, summaries, names)
     if errors:
@@ -968,35 +1123,45 @@ def kb_write(name: str = "", kind: str = "", summaries: list[dict] | None = None
                          [f"- [[{KB_PREFIX}{name}]] #source → {index} — 原文：{label}"])
         _kb_link_week_from_root_index(week, names)
         _kb_append_lines(KB_LOG, KB_LOG in names, "# kb log\n\n",
-                         [f"- {stamp}  write(source)  [[{KB_PREFIX}{name}]]  → {index}"])
-        git_commit_async(f"kb_write {full} (main)")
+                         [f"- {stamp}  write(source)  [[{KB_PREFIX}{name}]]  → {index}"
+                          f"  ({_caller_label()})"])
+        git_commit_async(f"kb_write {full} ({_caller_label()})")
         return f"OK {full} (source page)"
-    if source["type"] == "source":
+    if source.get("type") == "source":
         records.append(f"{KB_LINK_OUT}[[{KB_PREFIX}{source['name']}]]")
         _kb_add_link_records(_kb_full(source["name"]), f"{KB_LINK_IN}[[{full[:-3]}]]")
-    marker = None
+    markers = []
+    old_source_owed = None
     if merge_target is not None:
-        key = next(k for k in KB_MERGE_TARGET_KEYS if k in merge_target)
-        target = merge_target[key]
-        records.append(f"{KB_LINK_OUT}[[{KB_PREFIX}{target}]]")
-        _kb_add_link_records(_kb_full(target), f"{KB_LINK_IN}[[{full[:-3]}]]")
-        marker = _kb_marker_line(name, key, target,
-                                 (merge_target.get("reason") or "").strip())
+        key, targets = _kb_merge_target_pages(merge_target)
+        if key == "replace" and source.get("type") == "source":
+            old_source_owed = _kb_old_source_left_without_pages(targets[0], source["name"], names)
+        for target in targets:
+            records.append(f"{KB_LINK_OUT}[[{KB_PREFIX}{target}]]")
+            _kb_add_link_records(_kb_full(target), f"{KB_LINK_IN}[[{full[:-3]}]]")
+            markers.append(_kb_marker_line(name, key, target,
+                                           (merge_target.get("reason") or "").strip()))
     sb.write(full, _kb_join_links(_kb_knowledge_page(name, kind, summaries, source,
                                                      reasoning), records).encode("utf-8"))
     rows = [f"- [[{KB_PREFIX}{name}]] #{kind} → {item['index']}"
             f"{_kb_tag_suffix(item['tags'])} — "
             f"{_lf(item['text']).strip()}" for item in summaries]
-    if marker:
-        rows.append(marker)
-    _kb_append_lines(week_full, week_full in names, f"# {week} 待審\n\n", rows)
+    _kb_append_lines(week_full, week_full in names, f"# {week} 待審\n\n", rows + markers)
     _kb_link_week_from_root_index(week, names)
     indexes = ", ".join(item["index"] for item in summaries)
     _kb_append_lines(KB_LOG, KB_LOG in names, "# kb log\n\n",
                      [f"- {stamp}  write({kind})  [[{KB_PREFIX}{name}]]  "
-                      f"→ {indexes}" + (f"  {marker.strip()[2:]}" if marker else "")])
-    git_commit_async(f"kb_write {full} (main)")
-    return f"OK {full}" + (" (+ merge_target)" if marker else "")
+                      f"→ {indexes}" + "".join(f"  {m.strip()[2:]}" for m in markers)
+                      + f"  ({_caller_label()})"])
+    git_commit_async(f"kb_write {full} ({_caller_label()})")
+    reply = f"OK {full}" + (" (+ merge_target)" if markers else "")
+    if not old_source_owed:
+        return reply
+    _change_sessions_and_save(lambda state: state["old_sources_owed"].setdefault(
+        CALLER_SESSION_ID.get(), []).append({"old_source": old_source_owed, "new_page": name}))
+    return (f"{reply}\n舊 source 頁 {KB_PREFIX}{old_source_owed} 已經沒有知識頁連著，現在就作廢它："
+            f"kb_deprecate(name=\"{old_source_owed}\", reason=\"{name}\")。"
+            "作廢之前這個 session_id 的其它呼叫都會被拒收。")
 
 
 def _kb_link_week_from_root_index(week: str, names: set):
@@ -1080,36 +1245,204 @@ def _kb_append_tags_to_index_and_ancestor_lines(index: str,
     return report
 
 
+KB_TAGS_ROW_RE = re.compile(
+    r"^- \[\[kb/index/([^\]]+)\]\] #tags — ((?:[+-]#\S+)(?: [+-]#\S+)*)$")
+KB_ROUTING_TAG_RE = re.compile(r"\A[^\s!@#$%^&*(),.?\":{}|<>\\]+\Z")
+
+
+def _kb_routing_tags_error(tags) -> str | None:
+    """The shape check plus what SilverBullet reads as one hashtag: no
+    punctuation that ends a tag, and not digits only."""
+    shape_error = _kb_tags_error(tags)
+    if shape_error:
+        return shape_error
+    bad = [t for t in tags if not KB_ROUTING_TAG_RE.match(t) or t.isdigit()]
+    if bad:
+        return ("只能用中文、英文字母、數字、_、-，不可以全是數字，不可以有 . 與其它標點："
+                + ", ".join(bad))
+    return None
+
+
+def _kb_categories(names) -> list[str]:
+    return sorted(n[len(KB_INDEX_PREFIX):-3] for n in names
+                  if n.startswith(KB_INDEX_PREFIX) and n.endswith(".md")
+                  and not n.startswith(KB_WEEK_PREFIX) and n != KB_DEPRECATED_INDEX)
+
+
+def _kb_parent_page_of_category(index: str) -> str:
+    return _kb_index_full(index.rsplit("/", 1)[0]) if "/" in index else KB_ROOT_INDEX
+
+
+def _kb_category_line_position(lines: list[str], index: str, parent: str) -> int:
+    link = f"- [[{_kb_index_full(index)[:-3]}]]"
+    hits = [i for i, line in enumerate(lines)
+            if line == link or line.startswith(link + " ")]
+    if len(hits) != 1:
+        raise ValueError(f"{parent[:-3]} 沒有唯一的 {link} 行")
+    return hits[0]
+
+
+def _kb_child_category_names(index: str, categories: list[str]) -> list[str]:
+    """Names of the direct child categories: the tags on a category's line
+    that route into its children and are not open to change."""
+    depth = index.count("/") + 1
+    return [c.split("/")[-1] for c in categories
+            if c.startswith(index + "/") and c.count("/") == depth]
+
+
+def _kb_staged_tag_changes(names) -> list[dict]:
+    """Every tag change on the staging pages, oldest first:
+    {week_full, line, index, add, remove}."""
+    changes = []
+    for week_full in sorted(n for n in names if n.startswith(KB_WEEK_PREFIX)):
+        for line in sb.read(week_full).decode("utf-8").split("\n"):
+            row = KB_TAGS_ROW_RE.match(line)
+            if row:
+                signed = row.group(2).split(" ")
+                changes.append({"week_full": week_full, "line": line, "index": row.group(1),
+                                "add": [s[2:] for s in signed if s[0] == "+"],
+                                "remove": [s[2:] for s in signed if s[0] == "-"]})
+    return changes
+
+
+def _kb_tags_after_change(tags: list[str], change: dict, locked: list[str]) -> list[str]:
+    kept = [t for t in tags if t not in change["remove"] or t in locked]
+    return kept + [t for t in change["add"] if t not in kept]
+
+
+def _kb_signed_tags(add: list, remove: list) -> str:
+    return " ".join([f"-#{t}" for t in remove] + [f"+#{t}" for t in add])
+
+
 @mcp.tool
-def kb_append_index_tags(index: str, tags: list[str]) -> str:
-    """Add routing #tags to an existing kb category. When and how:
-    readme(), 知識庫 section."""
+def kb_tags(index: str = "", session_id: str = "") -> str:
+    """List the routing #tags of a kb category and of every category below
+    it. See readme()."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("kb_tags", session_id)
+    index = _kb_lower_index(index or "")
+    names = {f["name"] for f in sb.listing()}
+    categories = _kb_categories(names)
+    if index:
+        index_error = _kb_index_error(index)
+        if index_error:
+            raise ValueError(f"kb_tags 拒收：index {index_error}")
+        if index not in categories:
+            raise ValueError(f"kb_tags 拒收：index {KB_INDEX_PREFIX}{index} 不存在")
+    wanted = [c for c in categories if not index or c == index or c.startswith(index + "/")]
+    page_lines = {}
+    rows = []
+    for category in wanted:
+        parent = _kb_parent_page_of_category(category)
+        if parent not in page_lines:
+            page_lines[parent] = sb.read(parent).decode("utf-8").split("\n")
+        line = page_lines[parent][_kb_category_line_position(page_lines[parent], category, parent)]
+        locked = _kb_child_category_names(category, categories)
+        tags = [t for t in re.findall(r" #(\S+)", line) if t not in locked]
+        rows.append(category + _kb_tag_suffix(tags)
+                    + (f"　｜子分類（不能改）：{_kb_tag_suffix(locked).strip()}" if locked else ""))
+    staged = [f"{c['index']} {_kb_signed_tags(c['add'], c['remove'])}"
+              for c in _kb_staged_tag_changes(names) if c["index"] in wanted]
+    return "\n".join(["=== 分類與它現在的 tag ==="] + rows
+                     + ["=== 待審的 tag 改動（審核後才生效）==="] + (staged or ["(沒有)"]))
+
+
+@mcp.tool
+def kb_change_index_tags(index: str, add: list[str] | None = None,
+                         remove: list[str] | None = None, readme: str = "",
+                         session_id: str = "") -> str:
+    """Propose adding and removing routing #tags on one kb category. When
+    and how: readme()."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("kb_change_index_tags", session_id)
+    _raise_when_readme_version_is_not_current("kb_change_index_tags", readme)
     index = _kb_lower_index(index)
-    tags = _kb_lower_tags(tags)
+    add = _kb_lower_tags(add or [])
+    remove = _kb_lower_tags(remove or [])
     errors = []
+    names = {f["name"] for f in sb.listing()}
+    categories = _kb_categories(names)
     index_error = _kb_index_error(index)
     if index_error:
         errors.append(f"index: {index_error}")
-    tags_error = _kb_tags_error(tags)
-    if tags_error:
-        errors.append(f"tags: {tags_error}")
-    elif not tags:
-        errors.append("tags: 不得為空")
-    names = {f["name"] for f in sb.listing()}
-    if not index_error and _kb_index_full(index) not in names:
+    elif index not in categories:
         errors.append(f"index: {KB_INDEX_PREFIX}{index} 不存在")
+    add_error = _kb_routing_tags_error(add)
+    if add_error:
+        errors.append(f"add: {add_error}")
+    remove_error = _kb_tags_error(remove)
+    if remove_error:
+        errors.append(f"remove: {remove_error}")
+    if not errors and not add and not remove:
+        errors.append("add / remove: 至少要有一個")
     if errors:
-        raise ValueError("kb_append_index_tags 拒收：\n"
-                         + "\n".join(f"- {e}" for e in errors))
-    report = _kb_append_tags_to_index_and_ancestor_lines(index, tags)
-    if not report:
-        return f"OK {KB_INDEX_PREFIX}{index} (no new tags)"
+        raise ValueError("kb_change_index_tags 拒收：\n" + "\n".join(f"- {e}" for e in errors))
+    parent = _kb_parent_page_of_category(index)
+    lines = sb.read(parent).decode("utf-8").split("\n")
+    locked = _kb_child_category_names(index, categories)
+    tags = re.findall(r" #(\S+)", lines[_kb_category_line_position(lines, index, parent)])
+    for change in _kb_staged_tag_changes(names):
+        if change["index"] == index:
+            tags = _kb_tags_after_change(tags, change, locked)
+    both = [t for t in add if t in remove]
+    if both:
+        errors.append(f"add / remove: 同一個 tag 不能又加又刪：{', '.join(both)}")
+    locked_removed = [t for t in remove if t in locked]
+    if locked_removed:
+        errors.append(f"remove: 子分類的名字不能刪：{', '.join(locked_removed)}")
+    absent = [t for t in remove if t not in tags]
+    if absent:
+        errors.append(f"remove: 這個分類沒有這些 tag（待審的改動已算入）：{', '.join(absent)}")
+    present = [t for t in add if t in tags]
+    if present:
+        errors.append(f"add: 這個分類已經有這些 tag（待審的改動已算入）：{', '.join(present)}")
+    if errors:
+        raise ValueError("kb_change_index_tags 拒收：\n" + "\n".join(f"- {e}" for e in errors))
+    week = _kb_week_of(datetime.now())
+    week_full = f"{KB_WEEK_PREFIX}{week}.md"
+    signed = _kb_signed_tags(add, remove)
+    _kb_append_lines(week_full, week_full in names, f"# {week} 待審\n\n",
+                     [f"- [[{KB_INDEX_PREFIX}{index}]] #tags — {signed}"])
+    _kb_link_week_from_root_index(week, names)
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M%z")
     _kb_append_lines(KB_LOG, KB_LOG in names, "# kb log\n\n",
-                     [f"- {stamp}  tags  {KB_INDEX_PREFIX}{index}  "
-                      + " ".join(f"+#{t}" for t in tags)])
-    git_commit_async(f"kb_append_index_tags {KB_INDEX_PREFIX}{index} (main)")
-    return "\n".join([f"OK {KB_INDEX_PREFIX}{index}"] + report)
+                     [f"- {stamp}  propose(tags)  {KB_INDEX_PREFIX}{index}  {signed}"
+                      f"  ({_caller_label()})"])
+    git_commit_async(f"kb_change_index_tags {KB_INDEX_PREFIX}{index} ({_caller_label()})")
+    return f"OK {KB_INDEX_PREFIX}{index} (待審) {signed}"
+
+
+def kb_move_pending_tags(index: str) -> str:
+    """Review side (internal endpoint): carry out the oldest staged tag
+    change of category `index` on its line and drop it from the staging
+    page. Tags to remove that are gone and tags to add that are present are
+    skipped."""
+    index = _kb_lower_index(index)
+    names = {f["name"] for f in sb.listing()}
+    change = next((c for c in _kb_staged_tag_changes(names) if c["index"] == index), None)
+    if not change:
+        raise ValueError(f"kb_move_pending_tags 拒收：\n- {index} 沒有待審的 tag 改動")
+    categories = _kb_categories(names)
+    if index not in categories:
+        raise ValueError(f"kb_move_pending_tags 拒收：\n- {KB_INDEX_PREFIX}{index} 不存在；"
+                         "請使用者改待審頁上的那一行")
+    parent = _kb_parent_page_of_category(index)
+    lines = sb.read(parent).decode("utf-8").split("\n")
+    position = _kb_category_line_position(lines, index, parent)
+    tags = re.findall(r" #(\S+)", lines[position])
+    changed = _kb_tags_after_change(tags, change, _kb_child_category_names(index, categories))
+    removed = [t for t in tags if t not in changed]
+    added = [t for t in changed if t not in tags]
+    if removed or added:
+        lines[position] = f"- [[{_kb_index_full(index)[:-3]}]]" + _kb_tag_suffix(changed)
+        sb.write(parent, "\n".join(lines).encode("utf-8"))
+    kept = sb.read(change["week_full"]).decode("utf-8").split("\n")
+    kept.remove(change["line"])
+    _kb_save_week_page_or_remove_when_empty(change["week_full"], kept, names)
+    signed = _kb_signed_tags(added, removed) or "(沒有變動)"
+    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M%z")
+    _kb_append_lines(KB_LOG, KB_LOG in names, "# kb log\n\n",
+                     [f"- {stamp}  tags  {KB_INDEX_PREFIX}{index}  {signed}"])
+    git_commit_async(f"kb_move_pending_tags {KB_INDEX_PREFIX}{index} (main)")
+    return f"OK {KB_INDEX_PREFIX}{index}\n  tags {parent[:-3]}: {signed}"
 
 
 def kb_create_index(index: str) -> str:
@@ -1155,11 +1488,12 @@ def kb_move_pending_to_index(name: str,
         raise ValueError(f"kb_move_pending_to_index 拒收：\n- "
                          f"{KB_PREFIX}{name} 沒有待審行,也沒有作廢標記")
     marker_re = _kb_marker_re(name)
-    marker = marker_re.search(week_text) if pending else None
-    if marker and _kb_full(marker.group(2)) not in names:
-        errors.append(f"merge_target: {KB_PREFIX}{marker.group(2)} 已不存在"
-                      "（先前已被廢止或合併），這頁的修改建議無法執行；"
-                      "請使用者決定後改待審頁上的 ⇒ 行")
+    markers = list(marker_re.finditer(week_text)) if pending else []
+    for marker in markers:
+        if _kb_full(marker.group(2)) not in names:
+            errors.append(f"merge_target: {KB_PREFIX}{marker.group(2)} 已不存在"
+                          "（先前已被廢止或合併），這頁的修改建議無法執行；"
+                          "請使用者決定後改待審頁上的 ⇒ 行")
     proposed_all = [p for _, p, _, _ in pending]
     for proposed, final in final_index_by_proposed.items():
         if proposed not in proposed_all:
@@ -1211,7 +1545,7 @@ def kb_move_pending_to_index(name: str,
         _kb_append_lines(KB_LOG, KB_LOG in names, "# kb log\n\n",
                          [f"- {stamp}  move  [[{KB_PREFIX}{name}]]  → "
                           f"{', '.join(targets)}"])
-        if marker:
+        for marker in markers:
             key, change_target, reason = marker.group(1), marker.group(2), marker.group(3) or ""
             if key == "merge":
                 report += _kb_merge(change_target, name, names)
@@ -1238,9 +1572,11 @@ def kb_move_pending_to_index(name: str,
 
 
 @mcp.tool
-def kb_deprecate(name: str, reason: str, readme: str = "", index: str = "") -> str:
-    """Retire one existing kb page, or one glossary entry, with nothing
-    replacing it. Parameters and procedure: readme(), 知識庫 section."""
+def kb_deprecate(name: str, reason: str, readme: str = "", index: str = "",
+                 session_id: str = "") -> str:
+    """Retire one existing kb page, or one glossary entry. Parameters and
+    procedure: readme()."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("kb_deprecate", session_id)
     _raise_when_readme_version_is_not_current("kb_deprecate", readme)
     if index:
         return _kb_check_and_register_glossary_retirement(
@@ -1249,10 +1585,17 @@ def kb_deprecate(name: str, reason: str, readme: str = "", index: str = "") -> s
     reason = (reason or "").strip()
     names = {f["name"] for f in sb.listing()}
     errors = []
+    owed = next((o for o in _sessions()["old_sources_owed"].get(CALLER_SESSION_ID.get(), [])
+                 if o["old_source"] == name), None)
     if _kb_full(name) not in names:
         errors.append(f"name: {KB_PREFIX}{name} 不存在（或已廢止）")
     elif not _kb_page_kind(sb.read(_kb_full(name)).decode("utf-8")):
-        errors.append(f"name: {KB_PREFIX}{name} 是 source 頁，不能廢止")
+        if not owed:
+            errors.append(f"name: {KB_PREFIX}{name} 是 source 頁，不能廢止")
+        elif reason != owed["new_page"]:
+            errors.append(f"reason: 作廢 source 頁時填取代它的新頁 {owed['new_page']}")
+        else:
+            reason = f"由 {KB_PREFIX}{owed['new_page']} 取代"
     if not reason:
         errors.append("reason: 必填")
     change = _kb_changes_registered_against_pages(names).get(name)
@@ -1267,8 +1610,12 @@ def kb_deprecate(name: str, reason: str, readme: str = "", index: str = "") -> s
     _kb_link_week_from_root_index(week, names)
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M%z")
     _kb_append_lines(KB_LOG, KB_LOG in names, "# kb log\n\n",
-                     [f"- {stamp}  deprecate-proposed  [[{KB_PREFIX}{name}]]  — {reason}"])
-    git_commit_async(f"kb_deprecate {_kb_full(name)} (main)")
+                     [f"- {stamp}  deprecate-proposed  [[{KB_PREFIX}{name}]]  — {reason}"
+                      f"  ({_caller_label()})"])
+    git_commit_async(f"kb_deprecate {_kb_full(name)} ({_caller_label()})")
+    if owed:
+        _change_sessions_and_save(lambda state: state["old_sources_owed"][
+            CALLER_SESSION_ID.get()].remove(owed))
     return f"OK {KB_PREFIX}{name}"
 
 
@@ -1479,8 +1826,9 @@ def _kb_check_and_register_glossary_entry(index: str, term: str, text: str,
     _kb_link_week_from_root_index(week, names)
     _kb_append_lines(KB_LOG, KB_LOG in names, "# kb log\n\n",
                      [f"- {now.strftime('%Y-%m-%d %H:%M%z')}  write({KB_GLOSSARY_KIND})  "
-                      f"{index} 〔{term}〕" + (f"  {rows[1].strip()[2:]}" if change["key"] else "")])
-    git_commit_async(f"kb_write {_kb_glossary_full(index)} (main)")
+                      f"{index} 〔{term}〕" + (f"  {rows[1].strip()[2:]}" if change["key"] else "")
+                      + f"  ({_caller_label()})"])
+    git_commit_async(f"kb_write {_kb_glossary_full(index)} ({_caller_label()})")
     return (f"OK {_kb_glossary_full(index)[:-3]} 〔{term}〕"
             + (" (+ merge_target)" if change["key"] else ""))
 
@@ -1519,8 +1867,8 @@ def _kb_check_and_register_glossary_retirement(term: str, index: str, reason: st
     _kb_link_week_from_root_index(week, names)
     _kb_append_lines(KB_LOG, KB_LOG in names, "# kb log\n\n",
                      [f"- {now.strftime('%Y-%m-%d %H:%M%z')}  deprecate-proposed({KB_GLOSSARY_KIND})  "
-                      f"{index} 〔{term}〕  — {reason}"])
-    git_commit_async(f"kb_deprecate {_kb_glossary_full(index)} (main)")
+                      f"{index} 〔{term}〕  — {reason}  ({_caller_label()})"])
+    git_commit_async(f"kb_deprecate {_kb_glossary_full(index)} ({_caller_label()})")
     return f"OK {_kb_glossary_full(index)[:-3]} 〔{term}〕"
 
 
@@ -1585,9 +1933,10 @@ def kb_move_pending_glossary(index: str, term: str, final_index: str = "") -> st
 
 
 @mcp.tool
-def kb_glossary(index: str) -> str:
+def kb_glossary(index: str, session_id: str = "") -> str:
     """Read the glossary (term → meaning table) of one kb category. See
-    readme(), 知識庫 section."""
+    readme()."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("kb_glossary", session_id)
     index = _kb_lower_index(index)
     index_error = _kb_index_error(index)
     if index_error:
@@ -1607,57 +1956,90 @@ def _kb_above_and_below_separator(text: str) -> tuple[str, str]:
     return above, below
 
 
-def _kb_split(name: str) -> tuple[str, str]:
+def _kb_split(name: str, tool: str) -> tuple[str, str]:
     """What a caller may read of the page: (above, below) the separator. A
     page that was retired — or has a retirement / replacement / merge
     registered against it — is refused with one and the same wording. A page
     with a merge of its own registered gets the other page's original
     appended, as it will be stored once the merge is carried out."""
-    name = _kb_bare_name(name, "kb_read")
+    name = _kb_bare_name(name, tool)
     text = _page_text_or_none(_kb_full(name))
     if text is None:
         retired = _page_text_or_none(f"{KB_DEPRECATED_PREFIX}{name}.md")
         if retired is None:
-            raise ValueError(f"kb_read 拒收：{KB_PREFIX}{name} 不存在")
+            raise ValueError(f"{tool} 拒收：{KB_PREFIX}{name} 不存在")
         head = {line.split("：", 1)[0]: line.split("：", 1)[1]
                 for line in retired.split("\n")[1:6] if "：" in line}
         new_name = head.get(KB_REPLACED_BY_LINE[:-1], "").strip("[]")[len(KB_PREFIX):]
-        raise ValueError("kb_read 拒收：" + _kb_gone_note(
+        raise ValueError(f"{tool} 拒收：" + _kb_gone_note(
             name, "replace" if new_name else "deprecate", new_name or None,
             head.get(KB_REASON_LINE[:-1], "")))
     names = {f["name"] for f in sb.listing()}
     change = _kb_changes_registered_against_pages(names).get(name)
     if change:
-        raise ValueError("kb_read 拒收：" + _kb_gone_note(name, *change))
+        raise ValueError(f"{tool} 拒收：" + _kb_gone_note(name, *change))
     above, below = _kb_above_and_below_separator(text)
-    for week_full in (n for n in names if n.startswith(KB_WEEK_PREFIX)):
-        own = _kb_marker_re(name).search(sb.read(week_full).decode("utf-8"))
-        if own and own.group(1) == "merge":
-            _, absorbed = _kb_above_and_below_separator(
-                _page_text_or_none(_kb_full(own.group(2))) or "")
-            below = (f"{KB_ORIGINAL_HEADING}{name}\n{below.strip(chr(10))}\n\n"
-                     f"{KB_ORIGINAL_HEADING}{own.group(2)}\n{absorbed.strip(chr(10))}\n")
+    absorbed = []
+    for week_full in sorted(n for n in names if n.startswith(KB_WEEK_PREFIX)):
+        for own in _kb_marker_re(name).finditer(sb.read(week_full).decode("utf-8")):
+            if own.group(1) == "merge":
+                absorbed.append((own.group(2), _kb_above_and_below_separator(
+                    _page_text_or_none(_kb_full(own.group(2))) or "")[1]))
+    if absorbed:
+        below = _kb_originals_under_headings([(name, below)] + absorbed)
     return above, below
 
 
 @mcp.tool
-def kb_read(name: str) -> str:
-    """Read a kb page's summaries. See readme(), 知識庫 section."""
-    above, _ = _kb_split(name)
+def kb_read(name: str, session_id: str = "") -> str:
+    """Read a kb page's summaries. See readme()."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("kb_read", session_id)
+    above, _ = _kb_split(name, "kb_read")
     return above
 
 
 @mcp.tool
-def kb_read_original(name: str) -> str:
-    """Read a kb page's original material. See readme(), 知識庫 section."""
-    above, below = _kb_split(name)
+def kb_read_original(name: str, session_id: str = "") -> str:
+    """Read a kb page's original material. See readme()."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("kb_read_original", session_id)
+    above, below = _kb_split(name, "kb_read_original")
+    name = name.strip()
+    page_hash = _kb_hash_of_page_as_read(sb.read(_kb_full(name)).decode("utf-8"))
+    _change_sessions_and_save(lambda state: state["originals_read"].setdefault(
+        CALLER_SESSION_ID.get(), {}).update({name: page_hash}))
     return below or above
 
 
 @mcp.tool
-def kb_index() -> str:
-    """The kb entry point: root index, existing categories, recently added
-    pages. See readme(), 知識庫 section."""
+def kb_search(text: str, session_id: str = "") -> str:
+    """Find the kb pages a piece of text appears in. See readme()."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("kb_search", session_id)
+    wanted = _normalize_lf(text or "").strip().casefold()
+    if not wanted or "\n" in wanted:
+        raise ValueError("kb_search 拒收：text 須為非空單行")
+    names = {f["name"] for f in sb.listing()}
+    gone = _kb_changes_registered_against_pages(names)
+    found = []
+    for full in sorted(names):
+        name = full[len(KB_PREFIX):-3]
+        if not full.startswith(KB_PREFIX) or not KB_NAME_RE.match(name) or name in gone:
+            continue
+        above, below = _kb_above_and_below_separator(sb.read(full).decode("utf-8"))
+        part = "總結" if _kb_page_kind(above) else "原文"
+        hits = [f"  {part}｜{line.strip()}" for line in above.split("\n")[1:]
+                if wanted in line.casefold()]
+        hits += [f"  原文｜{line.strip()}" for line in below.split("\n")
+                 if wanted in line.casefold()]
+        if hits:
+            found += [f"{KB_PREFIX}{name}"] + hits
+    return "\n".join(found) or "(沒有頁出現這段字)"
+
+
+@mcp.tool
+def kb_index(session_id: str = "") -> str:
+    """The kb entry point: root index, existing categories, every glossary
+    table, recently added pages. See readme()."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("kb_index", session_id)
     all_names = [f["name"] for f in sb.listing()]
     names = sorted(n for n in all_names
                    if n.startswith(KB_INDEX_PREFIX) and n.endswith(".md"))
@@ -1670,27 +2052,29 @@ def kb_index() -> str:
             continue
         for line in (_page_text_or_none(n) or "").split("\n"):
             row = re.match(r"- \[\[kb/([^\]]+)\]\] ", line)
-            if row and row.group(1) not in gone and not KB_GLOSSARY_ROW_RE.match(line):
+            if row and row.group(1) not in gone and not KB_GLOSSARY_ROW_RE.match(line) \
+                    and not KB_TAGS_ROW_RE.match(line):
                 recent.append(line)
     staged = _kb_glossary_staged_changes(set(names))
-    glossary_sizes = {}
-    for index in ({n[len(KB_GLOSSARY_PREFIX):-3] for n in all_names
-                   if n.startswith(KB_GLOSSARY_PREFIX) and n.endswith(".md")}
-                  | {change["index"] for change in staged}):
-        size = len(_kb_glossary_entries_with_staged_changes(index, staged))
-        if size:
-            glossary_sizes[index] = size
-    categories = [f"{c}［glossary {glossary_sizes[c]} 條］" if c in glossary_sizes else c
-                  for c in sorted(set(categories) | set(glossary_sizes))]
+    glossary_tables = []
+    for index in sorted({n[len(KB_GLOSSARY_PREFIX):-3] for n in all_names
+                         if n.startswith(KB_GLOSSARY_PREFIX) and n.endswith(".md")}
+                        | {change["index"] for change in staged}):
+        entries = _kb_glossary_entries_with_staged_changes(index, staged)
+        if entries:
+            categories.append(index)
+            glossary_tables.append("\n".join([f"# {index}"] + [_kb_glossary_entry_line(e) for e in entries]))
+    categories = sorted(set(categories))
     root = [line for line in (_page_text_or_none(KB_ROOT_INDEX) or "(kb/index 不存在)").split("\n")
             if not line.startswith(f"- [[{KB_WEEK_PREFIX}")]
     return "\n".join([
         f"{README_VERSION_LABEL}{_readme_text_and_version()[1]}（和你讀到的不同就重新呼叫 readme()）",
         f"=== {KB_ROOT_INDEX[:-3]} ===",
         "\n".join(root),
-        "=== 現有分類（分類路徑；對應頁是 kb/index/<分類>；寫入時知識頁填在 summaries[].index、source 頁填 index；"
-        "［glossary N 條］= 這個分類有詞意查表，kb_glossary(<分類>) 讀）===",
+        "=== 現有分類（分類路徑；對應頁是 kb/index/<分類>；寫入時知識頁填在 summaries[].index、source 頁填 index）===",
         "\n".join(categories) or "(尚無分類)",
+        "=== glossary（詞 → 詞意，# 後面是它所屬的分類；問題裡的詞在哪個分類的表裡，就從那個分類讀起）===",
+        "\n".join(glossary_tables) or "(沒有)",
         "=== 近期新增的頁（分類頁上還看不到，找知識時這裡也要比對；→ 後面是它的分類）===",
         "\n".join(recent) or "(沒有)",
     ])
@@ -2070,6 +2454,7 @@ INTERNAL_OPERATIONS = {
     "kb_register_backlink": kb_register_backlink,
     "kb_move_pending_to_index": kb_move_pending_to_index,
     "kb_move_pending_glossary": kb_move_pending_glossary,
+    "kb_move_pending_tags": kb_move_pending_tags,
     "kb_create_index": kb_create_index,
 }
 

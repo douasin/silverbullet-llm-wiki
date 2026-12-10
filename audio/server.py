@@ -54,7 +54,7 @@ from starlette.responses import (FileResponse, HTMLResponse, JSONResponse,
                                  PlainTextResponse)
 from starlette.routing import Route
 
-BUILD_TAG = "2026-11-11 (kb-audio v2.14: versioned kb_write, backlink over HTTP)"
+BUILD_TAG = "2026-12-11 (kb-audio v2.15: bridge calls carry a session id)"
 
 SECRET = os.environ["AUDIO_PATH_SECRET"]
 KB_SECRET = os.environ["KB_PATH_SECRET"]
@@ -347,10 +347,16 @@ async def mcp_call(tool: str, **args) -> str:
         return "\n".join(b.text for b in result.content if hasattr(b, "text"))
 
 
+async def mcp_call_with_session_id(tool: str, **args) -> str:
+    """A bridge tool call under this service's own session id."""
+    session_id = (await mcp_call("get_session_id", directory="kb-audio")).split("：", 1)[1]
+    return await mcp_call(tool, session_id=session_id, **args)
+
+
 async def kb_write_call(**args) -> str:
     """kb_write with the version of the usage text the bridge currently serves."""
     version = (await mcp_call("readme")).split("\n", 1)[0].split("：", 1)[1]
-    return await mcp_call("kb_write", readme=version, **args)
+    return await mcp_call_with_session_id("kb_write", readme=version, **args)
 
 
 def register_backlink(name: str, from_page: str) -> str:
@@ -361,7 +367,7 @@ def register_backlink(name: str, from_page: str) -> str:
 
 
 def kb_context() -> str:
-    return asyncio.run(mcp_call("kb_index"))
+    return asyncio.run(mcp_call_with_session_id("kb_index"))
 
 
 def parse_proposal(raw: str) -> dict:
@@ -433,14 +439,15 @@ def append_home_audio_record(line: str) -> str:
     """Insert one list line right under the home page's 「kb 音檔記錄」
     heading (newest first) through the bridge. Returns a short note; a
     missing heading is reported, not fixed."""
-    text = asyncio.run(mcp_call("read_page", path=HOME_PAGE))
+    text = asyncio.run(mcp_call_with_session_id("read_page", path=HOME_PAGE))
     lines = text.split("\n")
     try:
         at = lines.index(HOME_AUDIO_HEADING)
     except ValueError:
         return f"首頁沒有「{HOME_AUDIO_HEADING}」段，沒有登記"
     lines.insert(at + 1, line)
-    return asyncio.run(mcp_call("write_page", path=HOME_PAGE, content="\n".join(lines)))
+    return asyncio.run(mcp_call_with_session_id("write_page", path=HOME_PAGE,
+                                                content="\n".join(lines)))
 
 
 def nearest_common_category(proposal: dict) -> str:

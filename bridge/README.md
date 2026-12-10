@@ -202,6 +202,8 @@ router 轉到反向代理的 port 即可,其餘相同。)
 | 工具 | 行為 |
 |---|---|
 | `readme()` | 回手冊頁全文與版本;呼叫端用法的唯一出處,見「呼叫端用法的出處」 |
+| `get_session_id(directory)` | 回這個工作目錄的 session id;下面每個工具都另帶 `session_id`(表上不重複列),見「呼叫者與欠帳」 |
+| `kb_search(text)` | 回出現這段字的 kb 頁名與那一行,總結與原文都搜,不分大小寫;已登記取代/作廢/合併的頁不列 |
 | `list_pages(prefix)` | 列頁面(size + name,略過 Library/) |
 | `read_page(path)` | 讀整頁(path 不用加 .md) |
 | `write_page(path, content)` | 整頁覆寫+寫後驗證(同 sb.py 的 verified 行為) |
@@ -212,7 +214,8 @@ router 轉到反向代理的 port 即可,其餘相同。)
 | `kb_glossary(index)` | 讀一個分類的詞意查表(詞 → 詞意) |
 | `kb_write(name, kind, summaries, source, original, reasoning, index, merge_target, readme)` | 寫一頁知識並登記進待審頁,見下節 |
 | `kb_deprecate(name, reason, readme)` | 提議作廢一頁既有知識,登記進待審頁 |
-| `kb_append_index_tags(index, tags)` | 既有分類補路由 #tag(小類行與祖先行),讀端 AI 徵得使用者許可後用 |
+| `kb_tags(index)` | 一個分類與它底下每一層分類現在的 tag,加上待審的 tag 改動;`index` 不帶回整個 kb |
+| `kb_change_index_tags(index, add, remove, readme)` | 對一個分類提出加、刪 tag,登記進待審頁,審核後才生效 |
 
 不在工具面、只走 `POST /<MCP_PATH_SECRET>/internal/<操作>`(body 是參數的 JSON 物件,回純文字,拒收回 400)的操作:
 
@@ -254,6 +257,29 @@ router 轉到反向代理的 port 即可,其餘相同。)
 
 大原文經 kb-audio `api/source` 進 kb 的維護面(主機、secret)見 `infra/audio/README.md`。
 
+### 呼叫者與欠帳(session id)
+
+- `get_session_id(directory)`:目錄(反斜線轉 `/`、去尾 `/`、不分大小寫)對一個 8 碼 id,第一次來才發,之後同目錄都回同一個;
+  不帶目錄的呼叫者全部共用空字串那一個 id。`readme` 與 `get_session_id` 以外的每個 MCP 工具都帶 `session_id`,
+  沒帶或不在表裡就拒收(`_raise_when_session_is_unknown_or_owes_and_note_caller`,在其它檢查之前)。internal 端點不帶、不擋。
+  連線時報的 client 名字在 `CLIENTS_WITH_A_DIRECTORY`(現在只有 `claude-code`,2026-12-11 實測它經 connector 連進來報的就是這個名字)
+  的呼叫者不帶目錄會被拒收,拿不到共用 id。
+- 狀態存在 `HISTORY_DIR/sessions.json`(space 之外,容器重啟後還在):`ids`(目錄 → id)、`old_sources_owed`
+  (id → `[{old_source, new_page}]`)、`originals_read`(id → 頁名 → 讀到時的內容雜湊)。
+- 記帳:`kb_write` 帶 `replace` 且帶 `source.type=source` 被接受時,舊知識頁後面的 source 頁(`原文:[[kb/…]]` 那一行)
+  和新的不同、而且它的 `被連` 裡除了被取代的頁以外沒有還在提供知識的 kb 頁,就記一筆在這個 id 上,回覆多一行叫它作廢。
+  舊 source 頁還有別的知識頁連著時不記;最後一頁被取代時才記。`merge`、`deprecate` 不記。
+- 擋:id 有欠帳時只收 `readme`、`get_session_id`、`kb_read_original`、`kb_deprecate`(`TOOLS_OPEN_WHILE_OLD_SOURCE_IS_OWED`),
+  其餘拒收並列出每一筆(舊 source 頁、取代它知識頁的新頁)。
+- 銷帳:`kb_deprecate(name=<舊 source 頁>, reason=<新頁 name>)`。source 頁只有在呼叫者的欠帳清單上才收,`reason` 不等於
+  那筆的新頁就拒收;收了之後登記成一般的 `⇒ deprecate` 標記(原因寫成「由 kb/<新頁> 取代」),週審時照常 retire。
+- 讀過才能指:`kb_read_original` 每次記下(id、頁名、該頁去掉連結記錄後的雜湊)。`merge_target` 的 `replace` / `merge`
+  指到的每一頁,它的原文所在頁(有 source 頁就是 source 頁,否則是它自己)沒有這個 id 的紀錄,或雜湊和現況不同,就拒收,
+  訊息寫出要讀哪一頁。
+- 操作記錄:`kb/log` 由 MCP 工具寫的行,以及這些工具的 git commit 訊息,行尾是 `(main @<id>)`;週審端點寫的沒有 id。
+- 非 AI 的呼叫者:kb-audio 用 `get_session_id(directory="kb-audio")`;Claude Code 的開場 hook 用 stdin 的 `cwd` 取 id,
+  連同 `kb_index` 的結果放進 context。
+
 ### 型態(kind)
 
 型態是 `kind` 的值,不是結構;四種頁長相相同,差別只在幾行:
@@ -282,13 +308,14 @@ tag `#<kind>`;`kb/log` 的 `write(<kind>)`。
   以 `/` 分層的路徑(層數不限)、無空白、首段不得為 `week`、總結單行、tags 為字串陣列且每個
   `^[^\s#]+$` 不重複、decision 必帶 reasoning 其它不得帶、來源欄位齊全、被參照的來源頁存在、`kb/<name>` 尚不存在(已存在拒收,不覆寫)——
   都是對入參本身的檢查,不看內容語意),任一不過整筆拒收、什麼都不寫;tag 與分類路徑一律小寫,四個接口(kb_write、搬行、
-  kb_create_index、kb_append_index_tags)都在橋內先 lower 再用,caller 不必處理;
+  kb_create_index、kb_change_index_tags)都在橋內先 lower 再用,caller 不必處理;
   通過後寫頁 → 當週待審頁每個提議分類加一行 → `kb/log` 加一行,**不回讀、不 lint**。
   換行一律在橋內正規化成 LF。
 - 知識頁:`# name` → `類型:<kind>` → 每個提議分類一段 `## 總結|<分類>` 單行 →
   (decision)`## 理由` 多行 → 分隔符 `-----以下為原文,非必要不讀-----` →
-  原文(type=text)、`來源:[[頁]]`(type=page,SilverBullet 既有頁只 link)或
-  `原文:[[kb/<name>_source]]`(type=source)。
+  `來源:[[頁]]`(type=page,SilverBullet 既有頁只 link)或
+  `原文:[[kb/<name>_source]]`(type=source)。知識頁不放原文,`kb_write` 拒收其它 type;
+  分隔符下直接是原文的頁是較早寫入的,讀取照舊。
 - 每次寫入也確保根 `kb/index` 存在並有一行 `- [[kb/index/week/<週>]] 待審`(沒有才補),
   所以搬行前知識頁就已經是 首頁 → kb/index → 待審頁 → 知識頁 可點到。
 - 待審頁行格式:`- [[kb/<name>]] #<kind> → <分類> #tag1 #tag2 — <總結>`(tag 可無)。
@@ -305,9 +332,14 @@ tag `#<kind>`;`kb/log` 的 `write(<kind>)`。
   kb-audio 容器(`infra/audio/`)用這個匯入。
 - `kb_create_index(index)`:已存在拒收;`kb/log` 加 `create` 行。根 `kb/index`
   不存在時工具會以 `# kb index` 標頭生出來;根頁全由工具生,沒有手寫段。
-- `kb_append_index_tags(index, tags)`:index 必須已存在;tag 同格式檢查、不得為空;
-  append 到該分類在父頁的行、祖先行補子分類名,已有的跳過、不刪;全部已有回 `OK … (no new tags)`,否則
-  `kb/log` 加 `tags` 行。
+- `kb_change_index_tags(index, add, remove, readme)`:index 必須已存在;`add` 另外檢查 SilverBullet 的
+  hashtag 格式(不含會斷 tag 的標點、不全是數字);`remove` 不得含子分類的名字;刪該行沒有的、加該行已有的
+  都拒收(同分類還在待審的改動先算進去)。通過後在當週待審頁加一行
+  `- [[kb/index/<分類>]] #tags — -#a +#b`,`kb/log` 加 `propose(tags)` 行,分類行本身不動。
+- `kb_move_pending_tags(index)`(審核端,internal endpoint):把該分類最舊的一行待審改動套到它在父頁的行上
+  (要刪的已經不在、要加的已經在就跳過),刪掉待審行,`kb/log` 加 `tags` 行。`review_move_all.py` 在頁與
+  glossary 之後跑它,所以改動也蓋得到這一批頁帶進來的 tag。使用者不要的改動,審核前刪掉待審頁上那一行。
+- `kb_tags(index)`:唯讀;子分類的名字另列在行尾,不算在可改的 tag 裡。
 - 待審頁的週次由 name 的 8 碼日期算 ISO 週;`kb_index` 列出**所有**還有待審行的週頁,不限本週,
   所以沒有「寫進下週頁而 kb_index 看不到」的情況。
 - **呼叫端不感知審核**:對呼叫端來說寫了就是寫了,一頁是已入庫還是待審、一個修改是已執行還是只登記,都與它無關,
@@ -325,8 +357,9 @@ tag `#<kind>`;`kb/log` 的 `write(<kind>)`。
   - 隨新頁提:`kb_write(..., merge_target={"replace"|"deprecate"|"merge": "<id>", "reason": …})`。入參檢查:三鍵互斥
     (可加 reason);replace / deprecate 必帶 reason、merge 不帶;target 須存在於 `kb/<id>`(已廢止的不算)且不是
     source 頁;不可指向自己;source 頁不能帶 merge_target;replace / merge 須同型態、同分類(target 的分類取其
-    `登記於` 記錄,還在待審的取提議分類)。待審頁在該頁的行後多一行
-    `  ⇒ [[kb/<new>]] <replace|deprecate|merge> [[kb/<id>]] — <reason>`。
+    `登記於` 記錄,還在待審的取提議分類)。帶 merge 的新頁可以不帶 `source`(新頁自己沒有原文)。待審頁在該頁的行後多一行
+    `  ⇒ [[kb/<new>]] <replace|deprecate|merge> [[kb/<id>]] — <reason>`。`merge` 的值可以是陣列,一次併好幾頁:
+    每一頁各自過同一套檢查、各一行 ⇒ 標記,週審時依序併進新頁(原文各在自己的 `## 原文｜<id>` 標題下)。
   - 沒有新頁的純作廢:`kb_deprecate(name, reason)` 只登記,不動任何頁:在當週(呼叫當天的 ISO 週)待審頁加一行
     `  ⇒ deprecate [[kb/<name>]] — <reason>`(沒有新頁當主詞,和上一種形狀不同),根 index 連到該待審頁,
     log 記 `deprecate-proposed`;該頁已被登記任何取代/作廢/合併時拒收。
@@ -341,7 +374,8 @@ tag `#<kind>`;`kb/log` 的 `write(<kind>)`。
     `[[kb/<id>|別名]]` → `[[kb/deprecated/<id>|別名]] #replaced [[kb/<new>]]`(deprecated 無尾巴);列入
     `kb/index/deprecated`(`- [[kb/deprecated/<id>]] #<狀態> — 原分類：…；原因：…；取代：…`),根 index 連
     `- [[kb/index/deprecated]] 已廢止`。它 append 過的路由 tag 不動(只增不刪)。
-  - merge → `_kb_merge`:新頁上半部不動,下半部改成 `## 原文｜<new>` + 新頁原文、`## 原文｜<id>` + 舊頁原文;
+  - merge → `_kb_merge`:新頁上半部不動,下半部改成 `## 原文｜<new>` + 新頁原文、`## 原文｜<id>` + 舊頁原文
+    (新頁沒帶 `source` 時沒有新頁那一段);
     新頁繼承舊頁的 `連到`/`被連` 記錄;舊頁從 index 拔行後刪除(沒有 deprecated 頁);引用舊頁的地方改
     `[[kb/<new>]] #merged`。
   待審頁「還有東西要審」的判定 = 有 `- [[` 行或 `  ⇒` 行(`_kb_has_pending`);kb_index 列哪些週頁用它,
@@ -367,8 +401,9 @@ tag `#<kind>`;`kb/log` 的 `write(<kind>)`。
   - 各種變更對表的作用:新增=加在表尾;replace=被指那一條換成新詞與新詞意,別名留著(扣掉與新詞同名的);
     merge=被指那一條的詞與別名都成為新詞的別名;deprecate=被指那一條移除(帶新詞時新詞加在表尾)。
   - 讀:`kb_glossary(index)` 回「已入庫的表依序套上該分類所有待審變更」的結果
-    (`_kb_glossary_entries_with_staged_changes`),所以呼叫端寫了就讀得到,和審過沒有無關。`kb_index` 的分類清單
-    對有詞條的分類標 `［glossary N 條］`,條數同樣照套完的算;還沒有分類頁、只有待審詞條的分類也會列出來。
+    (`_kb_glossary_entries_with_staged_changes`),所以呼叫端寫了就讀得到,和審過沒有無關。`kb_index` 的結果
+    帶每個分類的整張表(「glossary」區,一個分類一段 `# <分類>`),內容同樣照套完的算,所以 session 開頭就在 context 裡;
+    還沒有分類頁、只有待審詞條的分類也會列進分類清單。
     glossary 的待審行不列進「近期新增的頁」。
   - 審:`POST …/internal/kb_move_pending_glossary` `{"index", "term", "final_index"?}` 執行該分類裡這個詞最舊的一筆
     待審變更(`term` 是新詞;純作廢時是被作廢的詞),寫進 `final_index`(預設同分類)的表並從待審頁拿掉那幾行。

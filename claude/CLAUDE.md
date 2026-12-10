@@ -15,4 +15,4 @@
 11. share 兩級：`share: true` 對外唯讀，`share: edit` 只有使用者明確指定才能設。更新內容時 frontmatter 原樣保留。
 12. 文件型頁面頁首 `# 標題` 後放 `${widgets.commandButton("📋 複製整頁", "Copy Page Content")}`，內文用 `[[頁名|顯示文字]]` 互連。
 13. 動別條線的頁面先抓現行版再改，別的 session 或使用者可能剛寫過。
-14. **kb 知識庫**：SessionStart hook 會把 `kb_index` 的結果裝進 context；context 裡沒有就自己呼叫一次 `kb_index`。問題主題對得上 `kb_index` 結果裡某一條就先走 kb，讀法與寫法全部照維護手冊「知識庫」節（呼叫 MCP 工具 `readme()` 取得現行版），答案註明來源頁；對不上才用自身知識並標明未命中。
+14. **kb 知識庫**：SessionStart hook 會把這個工作目錄的 `session_id` 與 `kb_index` 的結果裝進 context；每次呼叫 SilverBullet MCP 工具都帶 `session_id`，context 裡沒有就照維護手冊「開始之前」自己拿。問題主題對得上 `kb_index` 結果裡某一條就先走 kb，讀法與寫法全部照維護手冊（呼叫 MCP 工具 `readme()` 取得現行版），答案註明來源頁；對不上才用自身知識並標明未命中。

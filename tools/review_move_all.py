@@ -1,7 +1,8 @@
 """Review: move everything on the weekly staging pages into place, oldest
 staging page first, through the bridge's internal endpoint: kb pages go into
-their category index, glossary entries into their category's table. Stops at
-the first refusal.
+their category index, glossary entries into their category's table, tag
+changes onto their category's line (after the pages, so a change also covers
+the tags those pages brought). Stops at the first refusal.
 
 usage: review_move_all.py [<proposed category>=<final category> ...]
 The bridge URL (…/<MCP_PATH_SECRET>/mcp) comes from SILVERBULLET_MCP_URL.
@@ -21,6 +22,7 @@ PAGE_ROW_RE = re.compile(r"^- \[\[kb/(?!glossary/)([^\]]+)\]\] #\S+ → (\S+)", 
 PAGE_RETIREMENT_RE = re.compile(r"^  ⇒ deprecate \[\[kb/([^\]]+)\]\]", re.M)
 GLOSSARY_ROW_RE = re.compile(r"^- \[\[kb/glossary/[^\]]+\]\] #glossary → (\S+) 〔(.+?)〕 — ")
 GLOSSARY_RETIREMENT_RE = re.compile(r"^  ⇒ deprecate 〔(.+?)〕 @ (\S+) — ")
+TAGS_ROW_RE = re.compile(r"^- \[\[kb/index/([^\]]+)\]\] #tags — ")
 
 
 def post_or_stop(operation, **arguments):
@@ -42,6 +44,7 @@ async def main():
         names = []
         proposed_by_name = {}
         glossary_moves = []
+        tag_moves = []
         for week in weeks:
             text = await call("read_page", path=week)
             for name, proposed in PAGE_ROW_RE.findall(text):
@@ -57,12 +60,17 @@ async def main():
                 retirement = GLOSSARY_RETIREMENT_RE.match(line)
                 if retirement:
                     glossary_moves.append({"index": retirement.group(2), "term": retirement.group(1)})
-        print(f"{len(names)} 頁、{len(glossary_moves)} 筆 glossary 待搬")
+                tags_row = TAGS_ROW_RE.match(line)
+                if tags_row:
+                    tag_moves.append(tags_row.group(1))
+        print(f"{len(names)} 頁、{len(glossary_moves)} 筆 glossary、{len(tag_moves)} 筆 tag 改動待搬")
         for name in names:
             final = {p: retarget[p] for p in proposed_by_name.get(name, []) if p in retarget}
             post_or_stop("kb_move_pending_to_index", name=name, final_index_by_proposed=final)
         for move in glossary_moves:
             post_or_stop("kb_move_pending_glossary", **move)
+        for index in tag_moves:
+            post_or_stop("kb_move_pending_tags", index=index)
         print("\n=== kb_index ===\n" + (await call("kb_index")).split("=== 現有分類")[1])
         print("=== week pages left ===\n" + await call("list_pages", prefix="kb/index/week/"))
 
