@@ -45,6 +45,7 @@ import markdown
 import uvicorn
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_context
+from fastmcp.server.middleware import Middleware
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
@@ -77,7 +78,7 @@ LOG_LEVEL = os.environ.get("LOG_LEVEL", "info")
 SPACE_DIR = os.environ.get("SPACE_DIR", "/space")
 HISTORY_DIR = os.environ.get("HISTORY_DIR", "/history")
 GIT_SWEEP_SECONDS = int(os.environ.get("GIT_SWEEP_SECONDS", "600"))
-BUILD_TAG = "2026-12-11 (session id on every tool, old source owed after replace, kb_search)"
+BUILD_TAG = "2026-12-27 (an original repeating half of an existing one is refused; a merge with a source answers M1)"
 # pages under this prefix are user-archived: AI tools must not read or write
 # them without the user's explicit permission (allow_archived=true)
 ARCHIVE_PREFIX = "Archive/"
@@ -228,6 +229,76 @@ mcp = FastMCP(
     ),
 )
 
+# ---- record of tool calls ----
+# Every MCP tool call is appended as one JSON line to a file per month under
+# HISTORY_DIR/events (outside the space, so a line is not a page revision):
+# when, which session id and client, which tool, what it pointed at, how it
+# ended. What a page says is never recorded: the arguments that carry page
+# text are left out. The review side (internal endpoints) is not recorded.
+EVENTS_DIR = os.path.join(HISTORY_DIR, "events")
+EVENT_ARGUMENTS_WITH_PAGE_TEXT = ("content", "original", "summaries", "reasoning", "checks")
+EVENT_ARGUMENTS_KEPT_ELSEWHERE = ("session_id", "readme")
+EVENT_RESULT_BY_REFUSAL_WORDING = (
+    ("session_id 沒帶", "沒帶或不認得 session id"),
+    ("要作廢它", "有舊 source 頁沒作廢"),
+    ("要回報它用上了沒有", "讀了原文沒回報"),
+    ("readme 參數不是現行版本", "readme 版本不對"),
+    ("你還沒讀過", "沒讀原文"),
+    ("個字元，上限", "超過長度"),
+    ("已作廢", "頁已作廢或被取代"),
+    ("已被取代", "頁已作廢或被取代"),
+    ("已併入", "頁已作廢或被取代"),
+    ("拒收", "其它拒收"),
+)
+_events_lock = threading.Lock()
+
+
+def _event_target(tool: str, arguments: dict) -> dict:
+    """What the call pointed at: its arguments without the ones that carry
+    page text or are recorded in their own field. A glossary meaning counts
+    as page text; a search text is kept."""
+    target = {key: value for key, value in arguments.items()
+              if key not in EVENT_ARGUMENTS_WITH_PAGE_TEXT + EVENT_ARGUMENTS_KEPT_ELSEWHERE
+              and not (key == "text" and tool != "kb_search")}
+    summaries = arguments.get("summaries")
+    if isinstance(summaries, list):
+        target["indexes"] = [item.get("index") for item in summaries if isinstance(item, dict)]
+    return target
+
+
+def _event_result_of_error(message: str) -> str:
+    return next((result for wording, result in EVENT_RESULT_BY_REFUSAL_WORDING
+                 if wording in message), "錯誤")
+
+
+def _append_event(tool: str, arguments: dict, result: str):
+    now = datetime.now().astimezone()
+    line = json.dumps({"time": now.isoformat(timespec="seconds"),
+                       "session_id": str(arguments.get("session_id") or ""),
+                       "client": get_context().session.client_params.clientInfo.name,
+                       "tool": tool, "target": _event_target(tool, arguments),
+                       "result": result}, ensure_ascii=False)
+    with _events_lock:
+        os.makedirs(EVENTS_DIR, exist_ok=True)
+        with open(os.path.join(EVENTS_DIR, f"{now:%Y-%m}.jsonl"), "a",
+                  encoding="utf-8", newline="\n") as f:
+            f.write(line + "\n")
+
+
+class AppendEventForEveryToolCall(Middleware):
+    async def on_call_tool(self, context, call_next):
+        tool, arguments = context.message.name, context.message.arguments or {}
+        try:
+            reply = await call_next(context)
+        except Exception as error:
+            _append_event(tool, arguments, _event_result_of_error(str(error)))
+            raise
+        _append_event(tool, arguments, "ok")
+        return reply
+
+
+mcp.add_middleware(AppendEventForEveryToolCall())
+
 README_PAGE = "AI 守則/SilverBullet 維護手冊.md"
 README_VERSION_LABEL = "readme 版本："
 
@@ -237,9 +308,16 @@ def _readme_text_and_version() -> tuple[str, str]:
     return text, hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 
+def _readme_version_as_readme_returns_it(version: str) -> str:
+    """The version with a part only readme() hands out, so that a caller
+    cannot take the value from any other tool's reply."""
+    return version + "-" + hmac.new(PATH_SECRET.encode("utf-8"), version.encode("utf-8"),
+                                    hashlib.sha256).hexdigest()[:6]
+
+
 def _raise_when_readme_version_is_not_current(tool: str, readme: str):
     """Refuse a call whose caller has not read the current usage text."""
-    if (readme or "").strip() == _readme_text_and_version()[1]:
+    if (readme or "").strip() == _readme_version_as_readme_returns_it(_readme_text_and_version()[1]):
         return
     raise ValueError(
         f"{tool} 拒收：readme 參數不是現行版本，用法可能已經更新。重新呼叫 readme() 讀完，"
@@ -252,19 +330,46 @@ def readme() -> str:
     """How to use this space and every tool here. Call it first in every
     session, and again whenever a tool tells you the usage has changed."""
     text, version = _readme_text_and_version()
-    return f"{README_VERSION_LABEL}{version}\n\n{text}"
+    return f"{README_VERSION_LABEL}{_readme_version_as_readme_returns_it(version)}\n\n{text}"
 
 
-# ---- callers and what they owe ----
+# ---- callers and the follow-up they owe ----
 # A caller is known by the session id get_session_id hands out for its
 # working directory: one id per directory, one shared id for callers that
-# have none. Every other tool but readme takes the id. A caller that replaced
-# the last knowledge page of a source page owes the retirement of that source
-# page; until it is done the id is refused everywhere except the tools that
-# clear it. The state lives outside the space, next to the page history.
+# have none. Every other tool but readme takes the id. The state lives
+# outside the space, next to the page history.
+#
+# Some calls leave a follow-up the caller must do before anything else. Each
+# kind is one entry of FOLLOW_UPS; a tool that creates one calls
+# _owe_follow_up_and_get_warning and puts the returned text after its reply;
+# until the follow-up is cleared (_clear_follow_ups) every tool outside that
+# kind's `tools_open` is refused with the same text. So the caller is told
+# twice, in the same words: by the call that created the follow-up, and by
+# any call it makes instead of doing it.
 SESSIONS_FILE = os.path.join(HISTORY_DIR, "sessions.json")
 SESSION_ID_LABEL = "session_id："
-TOOLS_OPEN_WHILE_OLD_SOURCE_IS_OWED = ("kb_read_original", "kb_deprecate")
+NEXT_STEP_LABEL = "【接下來】"
+FOLLOW_UP_LABEL = "【接下來必須做】"
+FOLLOW_UPS = {
+    "retire_old_source": {
+        "tools_open": ("kb_read_original", "kb_deprecate", "kb_report"),
+        "what": "你取代了知識頁，舊 source 頁已經沒有知識頁連著，要作廢它",
+        "how": lambda entry: (f"kb/{entry['old_source']}（它的知識頁已由 kb/{entry['new_page']} 取代）："
+                              f"kb_deprecate(name=\"{entry['old_source']}\", reason=\"{entry['new_page']}\"，"
+                              "加上 readme 與 session_id)"),
+        "manual": "動作:作廢舊 source 頁",
+        "when_not_yours": "這不是你這個對話造成的時候，把上面的清單報給使用者，停下。",
+    },
+    "report_original": {
+        "tools_open": ("kb_report",),
+        "what": "你讀了原文，要回報它用上了沒有",
+        "how": lambda entry: (f"kb/{entry['page']}：用上了 kb_report(result=\"used\", topic=\"<在找什麼>\", "
+                              f"used=[{{\"name\": \"{entry['page']}\", \"line\": \"<用到的那一行>\"}}])；"
+                              "沒用上 kb_report(result=\"not_used\", topic=\"<在找什麼>\")；都加上 session_id"),
+        "manual": "動作:查 kb 的回報原文那一步",
+        "when_not_yours": "",
+    },
+}
 # clients (by the name they give when connecting) that always work in a
 # directory, so they may not ask for the shared id
 CLIENTS_WITH_A_DIRECTORY = ("claude-code",)
@@ -274,12 +379,20 @@ _sessions_lock = threading.Lock()
 
 def _sessions() -> dict:
     """{"ids": {directory: session id},
-        "old_sources_owed": {session id: [{"old_source", "new_page"}]},
-        "originals_read": {session id: {kb page name: hash of what was read}}}"""
+        "owed": {session id: [{"follow_up": kind, …what that kind needs}]},
+        "originals_read": {session id: {kb page name: hash of what was read}}}
+    A file written before the follow-ups shared one list is read as if it
+    already had that shape."""
     if not os.path.exists(SESSIONS_FILE):
-        return {"ids": {}, "old_sources_owed": {}, "originals_read": {}}
+        return {"ids": {}, "owed": {}, "originals_read": {}}
     with open(SESSIONS_FILE, encoding="utf-8") as f:
-        return json.load(f)
+        state = json.load(f)
+    owed = state.setdefault("owed", {})
+    for session_id, entries in state.pop("old_sources_owed", {}).items():
+        owed.setdefault(session_id, []).extend({"follow_up": "retire_old_source", **e} for e in entries)
+    for session_id, names in state.pop("originals_unreported", {}).items():
+        owed.setdefault(session_id, []).extend({"follow_up": "report_original", "page": n} for n in names)
+    return state
 
 
 def _change_sessions_and_save(change):
@@ -301,17 +414,55 @@ def _raise_when_session_is_unknown_or_owes_and_note_caller(tool: str, session_id
             f"{tool} 拒收：session_id 沒帶，或橋不認得這個 id。先呼叫 "
             "get_session_id(directory=\"<你的工作目錄>\")（沒有工作目錄就不帶 directory），"
             "之後每次呼叫工具都帶它回的 id。")
-    owed = state["old_sources_owed"].get(session_id) or []
-    if owed and tool not in TOOLS_OPEN_WHILE_OLD_SOURCE_IS_OWED:
-        raise ValueError(
-            f"{tool} 拒收：這個 session_id 取代了知識頁，舊 source 頁還沒作廢。清完之前只收 "
-            "readme、get_session_id、" + "、".join(TOOLS_OPEN_WHILE_OLD_SOURCE_IS_OWED)
-            + "。還沒清的：\n"
-            + "\n".join(f"- kb/{o['old_source']}（它的知識頁已由 kb/{o['new_page']} 取代）"
-                        for o in owed)
-            + "\n清法：readme()「動作:作廢舊 source 頁」。這不是你這個對話造成的時候，"
-              "把上面的清單報給使用者。")
+    owed = state["owed"].get(session_id) or []
+    for kind, follow_up in FOLLOW_UPS.items():
+        entries = [entry for entry in owed if entry["follow_up"] == kind]
+        if entries and tool not in follow_up["tools_open"]:
+            raise ValueError(f"{tool} 拒收，這次呼叫沒有執行。" + _follow_up_warning(kind, entries)
+                             + follow_up["when_not_yours"])
     CALLER_SESSION_ID.set(session_id)
+
+
+def _follow_up_warning(kind: str, entries: list[dict]) -> str:
+    """The one wording for a follow-up: what is owed, how to do each, which
+    tools are still taken meanwhile."""
+    follow_up = FOLLOW_UPS[kind]
+    return (f"{FOLLOW_UP_LABEL}{follow_up['what']}。做完之前這個 session_id 只收 readme、get_session_id、"
+            + "、".join(follow_up["tools_open"]) + "，其它工具都拒收。\n"
+            + "\n".join(f"- {follow_up['how'](entry)}" for entry in entries)
+            + f"\n做法：readme()「{follow_up['manual']}」。")
+
+
+def _owe_follow_up_and_get_warning(kind: str, **details) -> str:
+    """Record the follow-up on the caller's session id (once) and return the
+    text the creating tool puts after its reply."""
+    entry = {"follow_up": kind, **details}
+
+    def add(state):
+        owed = state["owed"].setdefault(CALLER_SESSION_ID.get(), [])
+        if entry not in owed:
+            owed.append(entry)
+    _change_sessions_and_save(add)
+    return "\n\n" + _follow_up_warning(kind, [entry])
+
+
+def _follow_ups_owed(kind: str) -> list[dict]:
+    return [entry for entry in _sessions()["owed"].get(CALLER_SESSION_ID.get(), [])
+            if entry["follow_up"] == kind]
+
+
+def _clear_follow_ups(kind: str, should_clear=lambda entry: True):
+    def clear(state):
+        owed = state["owed"].get(CALLER_SESSION_ID.get(), [])
+        owed[:] = [entry for entry in owed
+                   if not (entry["follow_up"] == kind and should_clear(entry))]
+    _change_sessions_and_save(clear)
+
+
+def _next_step(text: str) -> str:
+    """A line put after a reply to say what the caller does next; unlike a
+    follow-up nothing is refused when it is skipped."""
+    return f"\n{NEXT_STEP_LABEL}{text}"
 
 
 def _caller_label() -> str:
@@ -325,8 +476,10 @@ def get_session_id(directory: str = "") -> str:
     key = (directory or "").strip().replace("\\", "/").rstrip("/").casefold()
     if not key and get_context().session.client_params.clientInfo.name in CLIENTS_WITH_A_DIRECTORY:
         raise ValueError("get_session_id 拒收：你有工作目錄，directory 帶它的完整路徑。")
-    return SESSION_ID_LABEL + _change_sessions_and_save(
+    session_id = _change_sessions_and_save(
         lambda state: state["ids"].setdefault(key, secrets.token_hex(4)))
+    return (f"{SESSION_ID_LABEL}{session_id}"
+            + _next_step(f"之後每次呼叫工具都帶 session_id=\"{session_id}\"。"))
 
 
 @mcp.tool
@@ -493,6 +646,12 @@ KB_MEDIA_PREFIX = "kb-media/"
 KB_KINDS = ("knowledge", "decision", "record", "source")
 KB_MERGE_TARGET_KEYS = ("replace", "deprecate", "merge")
 KB_RESERVED_INDEX_ROOTS = ("week", "deprecated")
+# knowledge / decision / record pages hold only what was distilled from a
+# source page, so their own text is capped (in characters: every letter,
+# CJK character, punctuation mark and space counts one); the long material
+# lives on the source page, which has no cap
+KB_SUMMARY_MAX_CHARACTERS = 80
+KB_REASONING_MAX_CHARACTERS = 500
 KB_NAME_RE = re.compile(r"\A\d{8}_[a-z0-9_]+\Z")
 KB_INDEX_RE = re.compile(r"\A[^/\s]+(?:/[^/\s]+)*\Z")
 KB_TAG_RE = re.compile(r"\A[^\s#]+\Z")
@@ -558,6 +717,50 @@ def _kb_lower_index(index):
 
 def _kb_tag_suffix(tags: list) -> str:
     return "".join(f" #{t}" for t in tags)
+
+
+def _kb_text_as_compared_with_a_tag(text: str) -> str:
+    """Case folded and without whitespace, _ and -, so a tag and the words it
+    is made of compare equal however they are joined."""
+    return re.sub(r"[\s_-]+", "", text.casefold())
+
+
+def _kb_errors_of_tags_given_by_summary_path_or_line(summaries: list, names) -> list[str]:
+    """One error for every tag of a page that says what the summary it comes
+    with, its category path or its category's line already says."""
+    categories = _kb_categories(names)
+    carried = _kb_tags_carried_by_staged_pages(names)
+    errors = []
+    for position, item in enumerate(summaries):
+        if not item["tags"]:
+            continue
+        summary = _kb_text_as_compared_with_a_tag(item["text"])
+        on_line, child_names = _kb_category_tags_and_child_names(item["index"], names,
+                                                                 categories, carried)
+        for tag in item["tags"]:
+            if _kb_text_as_compared_with_a_tag(tag) in summary:
+                reason = "這一筆的總結已經講到它"
+            elif tag in item["index"].split("/"):
+                reason = "它在分類路徑裡"
+            elif tag in on_line or tag in child_names:
+                reason = f"{item['index']} 的行上已經有它"
+            else:
+                continue
+            errors.append(f"summaries[{position}].tags: #{tag} 不收，{reason}；從 tags 拿掉")
+    return errors
+
+
+def _kb_categories_by_tag(names) -> dict:
+    """{tag: the categories whose line carries it}, the names of a category's
+    child categories counted among the tags of its line."""
+    categories = _kb_categories(names)
+    carried = _kb_tags_carried_by_staged_pages(names)
+    categories_by_tag = {}
+    for category in sorted({*categories, *carried}):
+        tags, child_names = _kb_category_tags_and_child_names(category, names, categories, carried)
+        for tag in tags + child_names:
+            categories_by_tag.setdefault(tag, []).append(category)
+    return categories_by_tag
 
 
 def _kb_week_of(date: datetime) -> str:
@@ -656,6 +859,28 @@ def _kb_week_rows_for(week_text: str, name: str) -> list[tuple]:
 def _kb_marker_line(name: str, key: str, target: str, reason: str) -> str:
     line = f"  ⇒ [[{KB_PREFIX}{name}]] {key} [[{KB_PREFIX}{target}]]"
     return f"{line} — {reason}" if reason else line
+
+
+def _kb_report_lines_of_page(name: str, kind: str, summaries: list,
+                             categories_by_tag: dict) -> list:
+    """What the user is shown about a page just written: the page, then each
+    category it is filed under with that category's tags, the other
+    categories whose line carries each of those tags, and the summary."""
+    lines = [f"- 頁：{KB_PREFIX}{name}（{kind}）"]
+    for item in summaries:
+        lines += [f"- 分類：{item['index']}",
+                  f"  - tag：{_kb_tag_suffix(item['tags']).strip() or '沒有'}"]
+        for tag in item["tags"]:
+            others = [category for category in categories_by_tag.get(tag, [])
+                      if category != item["index"]]
+            lines.append(f"    - #{tag} 也在：{'、'.join(others) or '別的分類沒有'}")
+        lines.append(f"  - 總結：{_lf(item['text']).strip()}")
+    return lines
+
+
+def _kb_report_line_of_merge_target(key: str, target: str, reason: str) -> str:
+    line = f"- {key}：{KB_PREFIX}{target}"
+    return f"{line}（{reason}）" if reason else line
 
 
 def _kb_marker_re(name: str):
@@ -926,6 +1151,12 @@ def _kb_merge_target_error(merge_target, name: str, kind: str, summaries: list,
     return errors
 
 
+def _is_kb_page_keeping_its_original_in_use(name: str, gone: dict) -> bool:
+    """True for a page no change is registered against, and for a page that
+    is merged into another: its original goes along into that page."""
+    return name not in gone or gone[name][0] == "merge"
+
+
 def _kb_old_source_left_without_pages(target: str, new_source: str, names: set) -> str | None:
     """Name of the source page behind kb/<target> when replacing that page
     with one that has `new_source` leaves no knowledge page on it; None when
@@ -939,7 +1170,7 @@ def _kb_old_source_left_without_pages(target: str, new_source: str, names: set) 
     others = [page for page in _kb_referrer_pages(
                   [r for r in records if r.startswith(KB_LINK_IN)], exclude={_kb_full(target)})
               if page.startswith(KB_PREFIX) and page in names
-              and page[len(KB_PREFIX):-3] not in gone]
+              and _is_kb_page_keeping_its_original_in_use(page[len(KB_PREFIX):-3], gone)]
     return None if others else old_source
 
 
@@ -993,6 +1224,9 @@ def _kb_check(name: str, kind: str, summaries: list, source: dict,
         errors.append("reasoning: decision 必填非空（為何這樣定、否決了什麼）")
     if kind != "decision" and reasoning:
         errors.append(f"reasoning: 只有 decision 能帶，{kind} 不得帶")
+    if len(reasoning.strip()) > KB_REASONING_MAX_CHARACTERS:
+        errors.append(f"reasoning: 現在 {len(reasoning.strip())} 個字元，上限 {KB_REASONING_MAX_CHARACTERS}"
+                      "（中英文、標點、空白、換行各算一個）；只留為何這樣定，經過與細節放 source 頁")
     if not summaries:
         errors.append(f"summaries: {kind} 必填且非空")
     seen = set()
@@ -1010,6 +1244,9 @@ def _kb_check(name: str, kind: str, summaries: list, source: dict,
         if not isinstance(text, str) or not text.strip() \
                 or "\n" in text.strip():
             errors.append(f"{label}.text: 須為非空單行")
+        elif len(text.strip()) > KB_SUMMARY_MAX_CHARACTERS:
+            errors.append(f"{label}.text: 現在 {len(text.strip())} 個字元，上限 {KB_SUMMARY_MAX_CHARACTERS}"
+                          "（中英文、標點、空白各算一個）；總結只留一句結論，細節放 source 頁")
         tags_error = (_kb_tags_error(item.get("tags") or [])
                       if isinstance(item, dict) else None)
         if tags_error:
@@ -1067,12 +1304,242 @@ def _kb_append_lines(full: str, exists: bool, header: str, lines: list):
     sb.write(full, (current + "\n".join(lines) + "\n").encode("utf-8"))
 
 
+# A page is written only once its writer has answered every item of the list
+# below against the page's own text. An item asks either for the sentence
+# that carries something the page must have, or for the sentence that breaks
+# a rule (KB_DRAFT_NONE when there is none). A sentence given as an answer
+# has to be found in the part of the page the item is about, so no item can
+# be answered without reading that part. Pages a service lays out for the
+# user in a form of its own, where the user confirms them, come without.
+DIRECTORIES_WRITING_WITHOUT_CHECKS = ("kb-audio",)
+KB_DRAFT_NONE = "無"
+KB_DRAFT_ANSWER_KINDS = {
+    "sentence": "照抄{part}裡的那一句",
+    "none": f"照抄{{part}}裡的那一段字；沒有就填「{KB_DRAFT_NONE}」",
+    "none_or_sentence": f"照抄{{part}}裡的那一段字；沒有就填「{KB_DRAFT_NONE}」",
+    "free": "整句寫出來",
+}
+KB_DRAFT_ORIGINAL_SENTENCES_BY_KIND = {
+    "knowledge": (("K1", "講它是什麼的那一句"), ("K2", "講它怎麼運作的那一句"),
+                  ("K3", "講它為什麼這樣的那一句")),
+    "decision": (("D1", "寫談定的選擇的那一句"),),
+    "record": (("E1", "寫那個時間點發生了什麼的那一句"),),
+}
+
+
+def _kb_draft_items(kind: str, summaries: list, reasoning: str,
+                    original: str | None, original_of_merged_pages: str | None) -> list[dict]:
+    """Every item a page of this shape has to answer, in the order they are
+    listed. `original` is the text the page rests on: what a source page is
+    about to hold, what the source of a knowledge page holds, or None when
+    the page does not point at one. `original_of_merged_pages` is the part
+    of it that comes from the pages a new page with a source of its own
+    takes in by merge, or None when there is no such part."""
+    items = []
+
+    def add(item_id, part, text, answer_kind, question, tags=()):
+        items.append({"id": item_id, "part": part, "text": text, "answer_kind": answer_kind,
+                      "question": question, "tags": tags})
+
+    if kind == "source":
+        add("O1", "原文", original, "none", "寫入當下不為真的句子")
+        add("O2", "原文", original, "none",
+            "講做了沒、做到哪、怎麼改出來的經過、誰回報了什麼、待辦的句子")
+        add("O3", "原文", original, "none",
+            "這份原文是文章、逐字稿或談定這件事的那段對話時：被改寫過、不是原樣的句子")
+        return items
+    if original is not None:
+        for item_id, question in KB_DRAFT_ORIGINAL_SENTENCES_BY_KIND[kind]:
+            add(item_id, "原文", original, "sentence", question)
+    if original_of_merged_pages is not None:
+        add("M1", "舊原文", original_of_merged_pages, "sentence",
+            "新頁寫的內容裡出自舊原文、現在仍然成立的那一句；一句都沒有時新頁不連舊原文，"
+            "merge_target 改用 replace")
+    for item in summaries:
+        suffix = f"@{item['index']}"
+        text = _lf(item["text"]).strip()
+        if original is not None:
+            add("S1" + suffix, "原文", original, "sentence", "這句總結依據的那一句")
+        add("S2" + suffix, "總結", text, "sentence", "這句總結的對象")
+        add("S3" + suffix, "總結", text, "none_or_sentence", "日期與工程狀態（做了沒、做到哪、第幾輪、已修、待辦）")
+        add("S4" + suffix, "總結", text, "none",
+            "數字明細、清單、步驟、各輪結果、檔案路徑、括號裡的補充")
+        add("S5" + suffix, "總結", text, "none",
+            "沒讀過這頁的人看不懂的名字（實驗代號、流水號、輪次）")
+        if item["tags"]:
+            add("T1" + suffix, "", None, "free",
+                f"「這頁除了 {item['index']} 之外，還牽涉＿＿＿」；空格只填另一個主題"
+                "（別的分類的名字、產品、系統、平台）；帶的每個 tag 都要是這一句裡的詞",
+                tuple(item["tags"]))
+            add("T2" + suffix, "tag", " ".join(item["tags"]), "none",
+                "這頁自己的現象、原因、解法、元件名，或「怎麼取 tag」的「不帶的詞」任何一種")
+    if kind == "decision":
+        add("R1", "", None, "free", "這個理由是誰講的、原話是什麼（照抄）；不是人講的就寫它的依據在哪")
+        add("R2", "理由", reasoning.strip(), "none", "談的經過、細節、工程狀態")
+    return items
+
+
+def _kb_draft_item_line(item: dict) -> str:
+    part = f"{item['part']}｜" if item["part"] else ""
+    how = KB_DRAFT_ANSWER_KINDS[item["answer_kind"]].format(part=item["part"])
+    return f"{item['id']}｜{part}{item['question']}（{how}）"
+
+
+def _kb_draft_answer_error(item: dict, answer) -> str | None:
+    if not isinstance(answer, str) or not answer.strip():
+        return "沒有填"
+    answer = answer.strip()
+    if item["answer_kind"] == "free":
+        missing = [tag for tag in item["tags"] if tag not in answer.casefold()]
+        return f"tag {' '.join(missing)} 不是這一句裡的詞" if missing else None
+    if answer == KB_DRAFT_NONE:
+        return f"這一項不能填「{KB_DRAFT_NONE}」" if item["answer_kind"] == "sentence" else None
+    if re.sub(r"\s+", "", answer) not in re.sub(r"\s+", "", item["text"]):
+        return f"{item['part']}裡沒有這段字，要照抄"
+    if item["answer_kind"] == "none":
+        return "你指出了不合規定的字句；改掉內容再送"
+    return None
+
+
+def _kb_draft_check_errors(items: list[dict], checks) -> list[str]:
+    if not isinstance(checks, list) or [c for c in checks if not isinstance(c, dict)]:
+        checks = []
+    answers = {c.get("id"): c.get("answer") for c in checks}
+    known = {item["id"] for item in items}
+    errors = [f"checks: 沒有 {item_id} 這一項" for item_id in answers if item_id not in known]
+    for item in items:
+        error = _kb_draft_answer_error(item, answers.get(item["id"]))
+        if error:
+            errors.append(f"checks {_kb_draft_item_line(item)}：{error}")
+    return errors
+
+
+def _kb_original_text_behind(source: dict) -> str | None:
+    if source.get("type") == "source":
+        return _kb_split_links(sb.read(_kb_full(source["name"])).decode("utf-8"))[0]
+    if source.get("type") == "page":
+        return sb.read(norm(source["page"])).decode("utf-8")
+    return None
+
+
+KB_ORIGINAL_ON_SOURCE_PAGE_LINE_RE = re.compile(r"^原文：\[\[kb/([^\]]+)\]\]$", re.MULTILINE)
+
+
+def _kb_original_text_of_knowledge_page(name: str) -> str:
+    """The original text a knowledge page rests on, as a caller reads it: the
+    lines of its own below the separator, followed by the text of every
+    source page that part points at. Headings, the lines pointing at source
+    pages and the title lines of source pages are not original text and are
+    left out."""
+    below = _kb_split(name, "kb_write")[1]
+    lines_of_its_own = [line for line in below.split("\n")
+                        if not line.startswith(KB_ORIGINAL_HEADING)
+                        and not KB_ORIGINAL_ELSEWHERE_RE.match(line.strip())]
+    texts_of_source_pages = [
+        _kb_split_links(_page_text_or_none(_kb_full(source_page)) or "")[0].partition("\n")[2]
+        for source_page in KB_ORIGINAL_ON_SOURCE_PAGE_LINE_RE.findall(below)]
+    return "\n".join(lines_of_its_own + texts_of_source_pages)
+
+
+# An original is written once; a later one holds only what is new, and a
+# page that rests on both points at both. So a new original that repeats an
+# existing one is refused. Originals are compared sentence by sentence, each
+# sentence case folded and reduced to its letters and digits. The new one is
+# refused when the sentences it shares with an existing one hold at least
+# this share of that one's characters. On the source pages as they stood when
+# the share was set, a rewrite of an original repeated 0.5 of it or more, and
+# a page taken out of an original several pages share repeated under 0.3.
+KB_SHARE_OF_AN_EXISTING_ORIGINAL_REFUSED = 0.5
+KB_ORIGINAL_SENTENCE_END_RE = re.compile("[\n。！？；]")
+
+
+def _kb_sentences_of_original_as_compared(text: str) -> set[str]:
+    """The sentences of an original, each case folded and reduced to its
+    letters and digits, so punctuation, spacing and list marks do not tell
+    two sentences apart."""
+    sentences = ("".join(character for character in sentence.casefold() if character.isalnum())
+                 for sentence in KB_ORIGINAL_SENTENCE_END_RE.split(text))
+    return {sentence for sentence in sentences if sentence}
+
+
+def _kb_originals_held_by_pages(names: set) -> dict[str, str]:
+    """{page path without .md: the original text it holds} for every kb page,
+    retired ones included: the text of a source page, or what a knowledge
+    page holds below its separator. A source page still in use that no page
+    links back to is left out: no page rests on it."""
+    originals = {}
+    for full in sorted(names):
+        prefix = KB_DEPRECATED_PREFIX if full.startswith(KB_DEPRECATED_PREFIX) else KB_PREFIX
+        if not full.startswith(prefix) or not KB_NAME_RE.match(full[len(prefix):-3]):
+            continue
+        text = sb.read(full).decode("utf-8")
+        above, below = _kb_above_and_below_separator(text)
+        if below.strip():
+            originals[full[:-3]] = below
+            continue
+        if not full.endswith("_source.md"):
+            continue
+        if prefix == KB_DEPRECATED_PREFIX or [record for record in _kb_split_links(text)[1]
+                                              if record.startswith(KB_LINK_IN)]:
+            originals[full[:-3]] = above.partition("\n")[2]
+    return originals
+
+
+def _kb_error_of_original_repeating_an_existing_one(original: str, names: set) -> str | None:
+    """The error for an original whose sentences repeat at least
+    KB_SHARE_OF_AN_EXISTING_ORIGINAL_REFUSED of an original a page already
+    holds, naming the one it repeats the largest share of; None when it
+    repeats none that far."""
+    sentences = _kb_sentences_of_original_as_compared(original)
+    most_repeated = None
+    for page, original_held in _kb_originals_held_by_pages(names).items():
+        sentences_held = _kb_sentences_of_original_as_compared(original_held)
+        characters_held = sum(map(len, sentences_held))
+        if not characters_held:
+            continue
+        sentences_repeated = sentences_held & sentences
+        share = sum(map(len, sentences_repeated)) / characters_held
+        if share >= KB_SHARE_OF_AN_EXISTING_ORIGINAL_REFUSED and (
+                most_repeated is None or share > most_repeated[0]):
+            most_repeated = (share, page, len(sentences_repeated), len(sentences_held))
+    if most_repeated is None:
+        return None
+    share, page, count_repeated, count_held = most_repeated
+    return (f"original: 這份原文重複了 {page} 的原文：那一頁原文 {count_held} 句裡有 {count_repeated} 句"
+            f"原樣出現在這裡，占它字數的 {share:.0%}（一半以上不收）。既有的原文不重寫一份："
+            "original 只寫新的事，那一頁原文裡的內容不寫進來，還成立的也不寫；"
+            "知識頁怎麼連著新舊兩份原文，見 readme()「動作:改一頁既有的 kb 頁」第 3 步")
+
+
+def _raise_when_caller_left_a_check_unanswered(kind: str, summaries: list, source: dict,
+                                               original: str, reasoning: str, checks,
+                                               merged_pages: list):
+    """`merged_pages` are the pages the new page takes in by merge. Their
+    originals stay with the new page, so they count as part of the original
+    the new page rests on."""
+    if _sessions()["ids"].get(DIRECTORIES_WRITING_WITHOUT_CHECKS[0]) == CALLER_SESSION_ID.get():
+        return
+    text_behind = original if kind == "source" else _kb_original_text_behind(source)
+    original_of_merged_pages = None
+    if text_behind is not None and merged_pages:
+        original_of_merged_pages = "\n".join(_kb_original_text_of_knowledge_page(page)
+                                             for page in merged_pages)
+        text_behind = f"{text_behind}\n{original_of_merged_pages}"
+    items = _kb_draft_items(kind, summaries, reasoning, text_behind, original_of_merged_pages)
+    errors = _kb_draft_check_errors(items, checks)
+    if errors:
+        raise ValueError(
+            "kb_write 拒收，什麼都沒寫：checks 要對下面每一項各填一筆 {\"id\": \"<項目>\", \"answer\": \"<答>\"}，"
+            "一次填齊再送。\n" + "\n".join(f"- {e}" for e in errors))
+
+
 @mcp.tool
 def kb_write(name: str = "", kind: str = "", summaries: list[dict] | None = None,
              source: dict | None = None, original: str = "",
              reasoning: str = "", file: str = "", index: str = "",
              merge_target: dict | None = None, readme: str = "",
-             term: str = "", text: str = "", session_id: str = "") -> str:
+             term: str = "", text: str = "",
+             checks: list[dict] | None = None, session_id: str = "") -> str:
     """Write ONE kb page or ONE glossary entry. Parameters and procedure:
     readme()."""
     _raise_when_session_is_unknown_or_owes_and_note_caller("kb_write", session_id)
@@ -1105,9 +1572,19 @@ def kb_write(name: str = "", kind: str = "", summaries: list[dict] | None = None
                        isinstance(merge_target, dict) and "merge" in merge_target)
     if merge_target is not None and not errors:
         errors += _kb_merge_target_error(merge_target, name, kind, summaries, names)
+    if not errors:
+        errors += _kb_errors_of_tags_given_by_summary_path_or_line(summaries, names)
     if errors:
         raise ValueError("kb_write 拒收：\n" + "\n".join(f"- {e}"
                                                       for e in errors))
+    merged_pages = (_kb_merge_target_pages(merge_target)[1]
+                    if isinstance(merge_target, dict) and "merge" in merge_target else [])
+    _raise_when_caller_left_a_check_unanswered(kind, summaries, source, original, reasoning, checks,
+                                               merged_pages)
+    if kind == "source":
+        error_of_repeating = _kb_error_of_original_repeating_an_existing_one(original, names)
+        if error_of_repeating:
+            raise ValueError(f"kb_write 拒收，什麼都沒寫：\n- {error_of_repeating}")
     full = _kb_full(name)
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M%z")
     week = _kb_week_of(datetime.strptime(name[:8], "%Y%m%d"))
@@ -1126,11 +1603,13 @@ def kb_write(name: str = "", kind: str = "", summaries: list[dict] | None = None
                          [f"- {stamp}  write(source)  [[{KB_PREFIX}{name}]]  → {index}"
                           f"  ({_caller_label()})"])
         git_commit_async(f"kb_write {full} ({_caller_label()})")
-        return f"OK {full} (source page)"
+        return f"OK {full} (source page)" + _next_step(
+            f"寫連回它的知識頁，source 填 {{\"type\": \"source\", \"name\": \"{name}\"}}。")
     if source.get("type") == "source":
         records.append(f"{KB_LINK_OUT}[[{KB_PREFIX}{source['name']}]]")
         _kb_add_link_records(_kb_full(source["name"]), f"{KB_LINK_IN}[[{full[:-3]}]]")
     markers = []
+    report_lines_of_merge_target = []
     old_source_owed = None
     if merge_target is not None:
         key, targets = _kb_merge_target_pages(merge_target)
@@ -1141,6 +1620,8 @@ def kb_write(name: str = "", kind: str = "", summaries: list[dict] | None = None
             _kb_add_link_records(_kb_full(target), f"{KB_LINK_IN}[[{full[:-3]}]]")
             markers.append(_kb_marker_line(name, key, target,
                                            (merge_target.get("reason") or "").strip()))
+            report_lines_of_merge_target.append(_kb_report_line_of_merge_target(
+                key, target, (merge_target.get("reason") or "").strip()))
     sb.write(full, _kb_join_links(_kb_knowledge_page(name, kind, summaries, source,
                                                      reasoning), records).encode("utf-8"))
     rows = [f"- [[{KB_PREFIX}{name}]] #{kind} → {item['index']}"
@@ -1154,14 +1635,16 @@ def kb_write(name: str = "", kind: str = "", summaries: list[dict] | None = None
                       f"→ {indexes}" + "".join(f"  {m.strip()[2:]}" for m in markers)
                       + f"  ({_caller_label()})"])
     git_commit_async(f"kb_write {full} ({_caller_label()})")
-    reply = f"OK {full}" + (" (+ merge_target)" if markers else "")
+    categories_by_tag = (_kb_categories_by_tag({f["name"] for f in sb.listing()})
+                         if any(item["tags"] for item in summaries) else {})
+    reply = f"OK {full}" + (" (+ merge_target)" if markers else "") + _next_step(
+        "把下面這幾行原樣回報給使用者：\n" + "\n".join(
+            _kb_report_lines_of_page(name, kind, summaries, categories_by_tag)
+            + report_lines_of_merge_target))
     if not old_source_owed:
         return reply
-    _change_sessions_and_save(lambda state: state["old_sources_owed"].setdefault(
-        CALLER_SESSION_ID.get(), []).append({"old_source": old_source_owed, "new_page": name}))
-    return (f"{reply}\n舊 source 頁 {KB_PREFIX}{old_source_owed} 已經沒有知識頁連著，現在就作廢它："
-            f"kb_deprecate(name=\"{old_source_owed}\", reason=\"{name}\")。"
-            "作廢之前這個 session_id 的其它呼叫都會被拒收。")
+    return reply + _owe_follow_up_and_get_warning(
+        "retire_old_source", old_source=old_source_owed, new_page=name)
 
 
 def _kb_link_week_from_root_index(week: str, names: set):
@@ -1305,6 +1788,41 @@ def _kb_staged_tag_changes(names) -> list[dict]:
     return changes
 
 
+KB_PAGE_ROW_WITH_TAGS_RE = re.compile(
+    r"^- \[\[kb/(?!glossary/|index/)[^\]]+\]\] #\S+ → (\S+)((?: #\S+)*) — ", re.MULTILINE)
+
+
+def _kb_tags_carried_by_staged_pages(names) -> dict:
+    """{category: tags} from the page rows on the staging pages, oldest first.
+    A category that has only such rows is in here with no index page yet."""
+    carried = {}
+    for week_full in sorted(n for n in names if n.startswith(KB_WEEK_PREFIX)):
+        for index, tag_suffix in KB_PAGE_ROW_WITH_TAGS_RE.findall(sb.read(week_full).decode("utf-8")):
+            tags = carried.setdefault(index, [])
+            tags += [t for t in re.findall(r" #(\S+)", tag_suffix) if t not in tags]
+    return carried
+
+
+def _kb_category_tags_and_child_names(index: str, names, categories: list[str],
+                                      carried: dict) -> tuple[list[str], list[str]]:
+    """(tags of the category with every written page and every tag change
+    counted, names of its child categories) — the same answer whether or not
+    the category's index page exists yet."""
+    locked = _kb_child_category_names(index, categories)
+    tags = []
+    if index in categories:
+        parent = _kb_parent_page_of_category(index)
+        lines = sb.read(parent).decode("utf-8").split("\n")
+        tags = [t for t in re.findall(r" #(\S+)",
+                                      lines[_kb_category_line_position(lines, index, parent)])
+                if t not in locked]
+    tags += [t for t in carried.get(index, []) if t not in tags and t not in locked]
+    for change in _kb_staged_tag_changes(names):
+        if change["index"] == index:
+            tags = _kb_tags_after_change(tags, change, locked)
+    return tags, locked
+
+
 def _kb_tags_after_change(tags: list[str], change: dict, locked: list[str]) -> list[str]:
     kept = [t for t in tags if t not in change["remove"] or t in locked]
     return kept + [t for t in change["add"] if t not in kept]
@@ -1322,35 +1840,28 @@ def kb_tags(index: str = "", session_id: str = "") -> str:
     index = _kb_lower_index(index or "")
     names = {f["name"] for f in sb.listing()}
     categories = _kb_categories(names)
+    carried = _kb_tags_carried_by_staged_pages(names)
+    known = sorted({*categories, *carried})
     if index:
         index_error = _kb_index_error(index)
         if index_error:
             raise ValueError(f"kb_tags 拒收：index {index_error}")
-        if index not in categories:
+        if index not in known:
             raise ValueError(f"kb_tags 拒收：index {KB_INDEX_PREFIX}{index} 不存在")
-    wanted = [c for c in categories if not index or c == index or c.startswith(index + "/")]
-    page_lines = {}
+    wanted = [c for c in known if not index or c == index or c.startswith(index + "/")]
     rows = []
     for category in wanted:
-        parent = _kb_parent_page_of_category(category)
-        if parent not in page_lines:
-            page_lines[parent] = sb.read(parent).decode("utf-8").split("\n")
-        line = page_lines[parent][_kb_category_line_position(page_lines[parent], category, parent)]
-        locked = _kb_child_category_names(category, categories)
-        tags = [t for t in re.findall(r" #(\S+)", line) if t not in locked]
+        tags, locked = _kb_category_tags_and_child_names(category, names, categories, carried)
         rows.append(category + _kb_tag_suffix(tags)
                     + (f"　｜子分類（不能改）：{_kb_tag_suffix(locked).strip()}" if locked else ""))
-    staged = [f"{c['index']} {_kb_signed_tags(c['add'], c['remove'])}"
-              for c in _kb_staged_tag_changes(names) if c["index"] in wanted]
-    return "\n".join(["=== 分類與它現在的 tag ==="] + rows
-                     + ["=== 待審的 tag 改動（審核後才生效）==="] + (staged or ["(沒有)"]))
+    return "\n".join(["=== 分類與它現在的 tag ==="] + rows)
 
 
 @mcp.tool
 def kb_change_index_tags(index: str, add: list[str] | None = None,
                          remove: list[str] | None = None, readme: str = "",
                          session_id: str = "") -> str:
-    """Propose adding and removing routing #tags on one kb category. When
+    """Add and remove routing #tags on one kb category. When
     and how: readme()."""
     _raise_when_session_is_unknown_or_owes_and_note_caller("kb_change_index_tags", session_id)
     _raise_when_readme_version_is_not_current("kb_change_index_tags", readme)
@@ -1360,10 +1871,11 @@ def kb_change_index_tags(index: str, add: list[str] | None = None,
     errors = []
     names = {f["name"] for f in sb.listing()}
     categories = _kb_categories(names)
+    carried = _kb_tags_carried_by_staged_pages(names)
     index_error = _kb_index_error(index)
     if index_error:
         errors.append(f"index: {index_error}")
-    elif index not in categories:
+    elif index not in categories and index not in carried:
         errors.append(f"index: {KB_INDEX_PREFIX}{index} 不存在")
     add_error = _kb_routing_tags_error(add)
     if add_error:
@@ -1375,13 +1887,8 @@ def kb_change_index_tags(index: str, add: list[str] | None = None,
         errors.append("add / remove: 至少要有一個")
     if errors:
         raise ValueError("kb_change_index_tags 拒收：\n" + "\n".join(f"- {e}" for e in errors))
-    parent = _kb_parent_page_of_category(index)
-    lines = sb.read(parent).decode("utf-8").split("\n")
-    locked = _kb_child_category_names(index, categories)
-    tags = re.findall(r" #(\S+)", lines[_kb_category_line_position(lines, index, parent)])
-    for change in _kb_staged_tag_changes(names):
-        if change["index"] == index:
-            tags = _kb_tags_after_change(tags, change, locked)
+    tags, locked = _kb_category_tags_and_child_names(index, names, categories, carried)
+    tags = locked + tags
     both = [t for t in add if t in remove]
     if both:
         errors.append(f"add / remove: 同一個 tag 不能又加又刪：{', '.join(both)}")
@@ -1390,10 +1897,13 @@ def kb_change_index_tags(index: str, add: list[str] | None = None,
         errors.append(f"remove: 子分類的名字不能刪：{', '.join(locked_removed)}")
     absent = [t for t in remove if t not in tags]
     if absent:
-        errors.append(f"remove: 這個分類沒有這些 tag（待審的改動已算入）：{', '.join(absent)}")
+        errors.append(f"remove: 這個分類沒有這些 tag：{', '.join(absent)}")
     present = [t for t in add if t in tags]
     if present:
-        errors.append(f"add: 這個分類已經有這些 tag（待審的改動已算入）：{', '.join(present)}")
+        errors.append(f"add: 這個分類已經有這些 tag：{', '.join(present)}")
+    in_path = [t for t in add if t in index.split("/")]
+    if in_path:
+        errors.append(f"add: 這些詞在分類路徑裡，不加：{', '.join(in_path)}")
     if errors:
         raise ValueError("kb_change_index_tags 拒收：\n" + "\n".join(f"- {e}" for e in errors))
     week = _kb_week_of(datetime.now())
@@ -1407,7 +1917,7 @@ def kb_change_index_tags(index: str, add: list[str] | None = None,
                      [f"- {stamp}  propose(tags)  {KB_INDEX_PREFIX}{index}  {signed}"
                       f"  ({_caller_label()})"])
     git_commit_async(f"kb_change_index_tags {KB_INDEX_PREFIX}{index} ({_caller_label()})")
-    return f"OK {KB_INDEX_PREFIX}{index} (待審) {signed}"
+    return f"OK {KB_INDEX_PREFIX}{index} {signed}"
 
 
 def kb_move_pending_tags(index: str) -> str:
@@ -1585,8 +2095,8 @@ def kb_deprecate(name: str, reason: str, readme: str = "", index: str = "",
     reason = (reason or "").strip()
     names = {f["name"] for f in sb.listing()}
     errors = []
-    owed = next((o for o in _sessions()["old_sources_owed"].get(CALLER_SESSION_ID.get(), [])
-                 if o["old_source"] == name), None)
+    owed = next((entry for entry in _follow_ups_owed("retire_old_source")
+                 if entry["old_source"] == name), None)
     if _kb_full(name) not in names:
         errors.append(f"name: {KB_PREFIX}{name} 不存在（或已廢止）")
     elif not _kb_page_kind(sb.read(_kb_full(name)).decode("utf-8")):
@@ -1614,8 +2124,7 @@ def kb_deprecate(name: str, reason: str, readme: str = "", index: str = "",
                       f"  ({_caller_label()})"])
     git_commit_async(f"kb_deprecate {_kb_full(name)} ({_caller_label()})")
     if owed:
-        _change_sessions_and_save(lambda state: state["old_sources_owed"][
-            CALLER_SESSION_ID.get()].remove(owed))
+        _clear_follow_ups("retire_old_source", lambda entry: entry == owed)
     return f"OK {KB_PREFIX}{name}"
 
 
@@ -1733,7 +2242,13 @@ def _kb_glossary_apply_change_or_explain_refusal(entries: list[dict],
         entries.append({"term": term, "aliases": [], "text": change["text"]})
         return None
     if term_at is not None and term_at != target_at:
-        return f"〔{term}〕 已是這個分類裡另一條的詞或別名"
+        if key != "merge":
+            return f"〔{term}〕 已是這個分類裡另一條的詞或別名"
+        absorbed = [n for entry in (entries[term_at], entries[target_at])
+                    for n in (entry["term"], *entry["aliases"]) if n.casefold() != term.casefold()]
+        entries[term_at] = {"term": term, "aliases": absorbed, "text": change["text"]}
+        del entries[target_at]
+        return None
     old = entries[target_at]
     if key == "replace":
         kept = [a for a in old["aliases"] if a.casefold() != term.casefold()]
@@ -2007,7 +2522,19 @@ def kb_read_original(name: str, session_id: str = "") -> str:
     page_hash = _kb_hash_of_page_as_read(sb.read(_kb_full(name)).decode("utf-8"))
     _change_sessions_and_save(lambda state: state["originals_read"].setdefault(
         CALLER_SESSION_ID.get(), {}).update({name: page_hash}))
-    return below or above
+    original = below or above
+    lines_of_its_own = [line for line in original.split("\n")
+                        if line.strip() and not line.startswith(KB_ORIGINAL_HEADING)
+                        and not KB_ORIGINAL_ELSEWHERE_RE.match(line.strip())]
+    source_pages = KB_ORIGINAL_ON_SOURCE_PAGE_LINE_RE.findall(original)
+    if not lines_of_its_own and not source_pages:
+        return original
+    reply = original if not source_pages else original.rstrip("\n") + _next_step(
+        "原文在" + ("那一頁，讀它：" if len(source_pages) == 1 else "這幾頁，每一頁都讀：")
+        + "、".join(f"kb_read_original(name=\"{page}\")" for page in source_pages) + "。")
+    if not lines_of_its_own:
+        return reply
+    return reply + _owe_follow_up_and_get_warning("report_original", page=name)
 
 
 @mcp.tool
@@ -2033,6 +2560,43 @@ def kb_search(text: str, session_id: str = "") -> str:
         if hits:
             found += [f"{KB_PREFIX}{name}"] + hits
     return "\n".join(found) or "(沒有頁出現這段字)"
+
+
+# Whether a lookup found something is read off what the caller did: a
+# category page and nothing after it means nothing there was wanted; a
+# summary without its original means the page was not used; only an original
+# that was read leaves the question open, so that is what the caller owes a
+# report for. An "original" that is just the line pointing at the source page
+# does not count as read.
+KB_REPORT_RESULTS = ("used", "not_used")
+# group 1 is the source page's name when the line points at one in kb/
+KB_ORIGINAL_ELSEWHERE_RE = re.compile(r"\A(?:原文：\[\[kb/([^\]]+)\]\]|來源：\[\[[^\]]+\]\])\Z")
+
+
+@mcp.tool
+def kb_report(result: str, topic: str, used: list[dict] | None = None,
+              session_id: str = "") -> str:
+    """Report whether the originals just read were used. When and how:
+    readme()."""
+    _raise_when_session_is_unknown_or_owes_and_note_caller("kb_report", session_id)
+    used = used or []
+    errors = []
+    if result not in KB_REPORT_RESULTS:
+        errors.append(f"result: 須為 {' / '.join(KB_REPORT_RESULTS)}")
+    if not isinstance(topic, str) or not topic.strip() or "\n" in topic.strip():
+        errors.append("topic: 須為非空單行，寫這次在找什麼")
+    if result == "used" and not used:
+        errors.append("used: result 是 used 時必填，列出用到的每一行")
+    if result != "used" and used:
+        errors.append(f"used: 只有 result 是 used 時帶，{result} 不得帶")
+    for position, item in enumerate(used):
+        if not isinstance(item, dict) or not all(
+                isinstance(item.get(key), str) and item[key].strip() for key in ("name", "line")):
+            errors.append(f"used[{position}]: 須為 {{\"name\", \"line\"}}，兩個都是非空字串")
+    if errors:
+        raise ValueError("kb_report 拒收：\n" + "\n".join(f"- {e}" for e in errors))
+    _clear_follow_ups("report_original")
+    return "OK kb_report"
 
 
 @mcp.tool
@@ -2068,7 +2632,8 @@ def kb_index(session_id: str = "") -> str:
     root = [line for line in (_page_text_or_none(KB_ROOT_INDEX) or "(kb/index 不存在)").split("\n")
             if not line.startswith(f"- [[{KB_WEEK_PREFIX}")]
     return "\n".join([
-        f"{README_VERSION_LABEL}{_readme_text_and_version()[1]}（和你讀到的不同就重新呼叫 readme()）",
+        f"readme 版本的前 8 碼：{_readme_text_and_version()[1]}"
+        "（你讀到的版本不是這 8 碼開頭就重新呼叫 readme()；寫入要帶的是 readme() 回的整個版本）",
         f"=== {KB_ROOT_INDEX[:-3]} ===",
         "\n".join(root),
         "=== 現有分類（分類路徑；對應頁是 kb/index/<分類>；寫入時知識頁填在 summaries[].index、source 頁填 index）===",
@@ -2518,6 +3083,8 @@ if __name__ == "__main__":
         ssl_kwargs = {"ssl_certfile": SSL_CERTFILE, "ssl_keyfile": SSL_KEYFILE}
     scheme = "https" if ssl_kwargs else "http"
     _git_init()
+    if os.path.isdir(HISTORY_DIR):
+        os.makedirs(EVENTS_DIR, exist_ok=True)  # the daily backup packs it, so it must exist
     threading.Thread(target=_sweep_loop, daemon=True).start()
     print(f"SilverBullet MCP build {BUILD_TAG}", flush=True)
     print(f"listening on {scheme}://0.0.0.0:{PORT} "

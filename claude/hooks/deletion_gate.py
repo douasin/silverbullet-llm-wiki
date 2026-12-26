@@ -1,0 +1,383 @@
+"""Claude Code PreToolUse hook for the Bash and PowerShell tools: a call that deletes is refused,
+unless the whole call is the one accepted form and every target of it passes the checks below.
+A call that runs a script file whose text deletes, or that runs text that is not in the command,
+is refused as well. A refused call stays refused however often it is sent again.
+
+usage (stdin is the hook's JSON):
+  python deletion_gate.py
+
+The one accepted form, where the whole command is nothing but:
+  Bash         rm [-r] [-f] TARGET...
+  PowerShell   Remove-Item [-Recurse] [-Force] -LiteralPath TARGET[,TARGET...]
+A target is accepted when all of these hold:
+  - it is written as an absolute path with a drive letter, without a variable, a command
+    substitution, a wildcard, ~ or ..
+  - it exists
+  - it lies below the working directory of the session or below the temporary directory, and is
+    neither of the two
+  - neither it, nor a directory above it, nor anything inside it is a junction, a symlink or
+    named .git
+"""
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path, PureWindowsPath
+
+TOOL_NAME_OF_BASH = "Bash"
+TOOL_NAME_OF_POWERSHELL = "PowerShell"
+SECONDS_ALLOWED_FOR_LOOKING_INSIDE_TARGETS = 8
+LONGEST_WORD_TRIED_AS_FILE_PATH = 260
+CHARACTERS_AROUND_WORDING = " \t\r\n;&|({\"'`"
+
+COMMAND_START = (r"(?:^|[;&|({\n\"'`]|/c\s|\b(?:then|do|else|sudo|xargs|exec|execdir|call|start)\s)"
+                 r"\s*")
+GIT_UP_TO_SUBCOMMAND = (r"\bgit(?:\.exe)?"
+                        r"(?:\s+(?:-c\s+(?:\"[^\"]*\"|'[^']*'|\S+)|-{1,2}[\w-]+(?:=\S+)?))*\s+")
+GIT_TARGET_THAT_IS_A_WHOLE_DIRECTORY = r"(?:\./?|:/|\*)(?=[\s;&|)]|$)"
+DELETION_WORDING_ANYWHERE = re.compile("|".join((
+    r"(?<![\w-])rm(?:_r?f?|dir|tree)?(?:sync)?(?![\w-])",
+    r"(?<![\w-])unlink(?:sync|at)?(?![\w-])",
+    r"(?<![\w-])(?:shred|rimraf|removedirs|send2trash)(?![\w-])",
+    r"\bos\.remove\b|(?<![\w.])remove\s*\(|\bremove_(?:dir|entry|entry_secure|file)\b",
+    r"\bfs\w*\.remove\w*|\bemptydir(?:sync)?\b",
+    r"\bdelete\w*\s*\(",
+    r"\bremove-\w+|\bclear-(?:recyclebin|disk)\b|\bformat-volume\b",
+    r"(?<![\w-])-delete\b|--delete\b[\w-]*|--remove-source-files\b|--remove-files\b",
+    r"(?:-X|--request)[\s=]*[\"']?delete\b|-method\s+[\"']?delete\b",
+    r"\brobocopy\b[^;&|\n]*/(?:mir|purge|mov|move)\b",
+    GIT_UP_TO_SUBCOMMAND + (r"(?:clean\b|reset\b[^;&|\n]*\s--hard\b|stash\s+(?:drop|clear)\b"
+                            r"|worktree\s+remove\b"
+                            r"|restore\b(?![^;&|\n]*--staged)[^;&|\n]*[ \t]"
+                            + GIT_TARGET_THAT_IS_A_WHOLE_DIRECTORY
+                            + r"|restore\b(?=[^;&|\n]*(?:--worktree\b|\s-w\b))[^;&|\n]*[ \t]"
+                            + GIT_TARGET_THAT_IS_A_WHOLE_DIRECTORY
+                            + r"|checkout\s+(?:" + GIT_TARGET_THAT_IS_A_WHOLE_DIRECTORY
+                            + r"|(?:\S+\s+)?--[ \t]+(?:[^\s;&|]+[ \t]+)*"
+                            + GIT_TARGET_THAT_IS_A_WHOLE_DIRECTORY + r"))"),
+    r"\bdiskpart\b|\bmkfs\b[.\w]*|\bdd\b[^;&|\n]*\bof=",
+)), re.IGNORECASE)
+DELETION_COMMAND_AT_COMMAND_START = re.compile(
+    COMMAND_START + r"(?:(?:rd|del|erase|ri)(?:\.exe)?(?=\s|$)|format(?:\.com)?\s+[a-z]:)",
+    re.IGNORECASE)
+
+INTERPRETER_NAME = (r"(?:bash|sh|zsh|dash|ksh|python[\d.]*w?|py|node|nodejs|deno|bun|pwsh|powershell"
+                    r"|cmd|ruby|perl|php)")
+RUN_OF_TEXT_THAT_IS_NOT_IN_THE_COMMAND = re.compile("|".join((
+    (r"(?<!\|)\|\s*(?:sudo\s+)?" + INTERPRETER_NAME
+     + r"(?:\.exe)?(?:\s+-(?:s\b[^;&|\n]*)?)?\s*(?=$|[;&|)\n])"),
+    r"\|\s*(?:iex|invoke-expression)\b",
+    COMMAND_START + r"(?:eval|iex|invoke-expression)(?=\s|$)",
+    r"\b(?:pwsh|powershell)(?:\.exe)?\b[^;|\n]*?\s-e(?:c|n[a-z]*)?\s",
+    r"\b(?:bash|sh|zsh|source)\s+<\(|(?:^|[;&|\n])\s*\.\s+<\(",
+)), re.IGNORECASE)
+RUN_OF_TEXT_THAT_IS_NOT_IN_THE_COMMAND_BY_TOOL_NAME = {
+    TOOL_NAME_OF_BASH: re.compile(r"(?:^|[;&|\n])\s*\"?(?:\$\(|`|\$\{?\w+\}?\"?(?=\s|$))"),
+    TOOL_NAME_OF_POWERSHELL: re.compile(r"(?:^|[;|{(\n])\s*&\s*[$(]"),
+}
+
+SCRIPT_FILE_SUFFIXES = (".py", ".pyw", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd",
+                        ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".php")
+SUFFIXES_OF_SCRIPTS_MADE_OF_COMMANDS = (".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", "")
+# Script files a call may name whatever their text says: the ones that are copied to the NAS
+# and run there, and the ones the user has named one by one. Set the folder below to where this
+# repository is cloned.
+FOLDER_OF_FILES_COPIED_TO_THE_NAS = Path.home() / "silverbullet-llm-wiki"
+SCRIPT_FILES_WHOSE_TEXT_IS_NOT_LOOKED_INTO = (
+    FOLDER_OF_FILES_COPIED_TO_THE_NAS / "bridge" / "server.py",
+    FOLDER_OF_FILES_COPIED_TO_THE_NAS / "bridge" / "funnel_watchdog.sh",
+    FOLDER_OF_FILES_COPIED_TO_THE_NAS / "bridge" / "funnel_watchdog_hourly.sh",
+    FOLDER_OF_FILES_COPIED_TO_THE_NAS / "audio" / "server.py",
+)
+# A word of a command that begins like this names a file on the NAS, not one on this machine.
+START_OF_PATHS_ON_THE_NAS = "/volume1/"
+NAME_OF_COMMAND_THAT_RUNS_SCRIPT_FILES = re.compile(
+    INTERPRETER_NAME
+    + r"|source|\.|tsx|ts-node|uv|uvx|poetry|pipenv|conda|npx|pytest|env|sudo|time|nohup|winpty"
+      r"|call|start|command|exec",
+    re.IGNORECASE)
+
+TARGET_WORD = r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',]+)"
+TARGET_WORD_PARTS = re.compile(r"\"([^\"\n]*)\"|'([^'\n]*)'|([^\s\"',]+)")
+ACCEPTED_FORM_BY_TOOL_NAME = {
+    TOOL_NAME_OF_BASH: re.compile(
+        rf"\s*rm(?:[ \t]+-[rRf]+)*(?:[ \t]+--)?((?:[ \t]+{TARGET_WORD})+)\s*"),
+    TOOL_NAME_OF_POWERSHELL: re.compile(
+        rf"\s*Remove-Item(?:[ \t]+-(?:Recurse|Force))*[ \t]+-LiteralPath[ \t]+"
+        rf"({TARGET_WORD}(?:[ \t]*,[ \t]*{TARGET_WORD})*)(?:[ \t]+-(?:Recurse|Force))*\s*",
+        re.IGNORECASE),
+}
+CHARACTER_NOT_ACCEPTED_IN_QUOTED_TARGET = re.compile(r"[^\w ./\\:+=@()-]")
+CHARACTER_NOT_ACCEPTED_IN_UNQUOTED_TARGET = re.compile(r"[^\w./\\:+=@-]")
+
+
+def find_deletion_wording(text: str, command_names_count: bool) -> str:
+    """The first piece of the text that reads as a deletion, or "" when no piece does. Names that
+    are a deletion only where a command starts are looked for when command_names_count is set."""
+    wording = DELETION_WORDING_ANYWHERE.search(text)
+    if not wording and command_names_count:
+        wording = DELETION_COMMAND_AT_COMMAND_START.search(text)
+    if not wording:
+        return ""
+    return wording.group(0).strip(CHARACTERS_AROUND_WORDING)
+
+
+def find_run_of_text_that_is_not_in_the_command(command: str, tool_name: str) -> str:
+    """The first piece of the command that runs text the command itself does not hold (piped into
+    an interpreter, encoded, evaluated, or taken from a variable or another command's output),
+    or "" when no piece does."""
+    wording = (RUN_OF_TEXT_THAT_IS_NOT_IN_THE_COMMAND.search(command)
+               or RUN_OF_TEXT_THAT_IS_NOT_IN_THE_COMMAND_BY_TOOL_NAME[tool_name].search(command))
+    if not wording:
+        return ""
+    return wording.group(0).strip(CHARACTERS_AROUND_WORDING)
+
+
+def split_command_into_words_of_each_simple_command(command: str) -> list:
+    """One list of words for each simple command in the command. A pair of quotes holds one word
+    together and is dropped; no character is read as an escape."""
+    simple_commands, words, characters_of_word, open_quote, word_started = [], [], [], "", False
+    for character in command:
+        if open_quote:
+            if character == open_quote:
+                open_quote = ""
+            else:
+                characters_of_word.append(character)
+            continue
+        if character in "\"'":
+            open_quote, word_started = character, True
+            continue
+        if character not in " \t\r\n;|&(){}<>":
+            characters_of_word.append(character)
+            word_started = True
+            continue
+        if word_started:
+            words.append("".join(characters_of_word))
+            characters_of_word, word_started = [], False
+        if character in "\n;|&(){}" and words:
+            simple_commands.append(words)
+            words = []
+    if word_started:
+        words.append("".join(characters_of_word))
+    if words:
+        simple_commands.append(words)
+    return simple_commands
+
+
+def resolve_word_as_file_path(word: str, working_directory: Path) -> Path:
+    text = word.split("::")[0]
+    if word.startswith("-") and "=" in word:
+        text = text.split("=", 1)[1]
+    path_with_drive_as_directory = re.fullmatch(r"/([A-Za-z])/(.*)", text)
+    if path_with_drive_as_directory:
+        text = f"{path_with_drive_as_directory.group(1)}:/{path_with_drive_as_directory.group(2)}"
+    elif text.startswith(("~/", "~\\")):
+        text = str(Path.home()) + text[1:]
+    return working_directory / text
+
+
+def list_script_files_the_command_runs_and_words_naming_missing_ones(command: str,
+                                                                    working_directory: Path):
+    """(the script files the command runs that exist, the words of the command that name a script
+    file to run that does not exist)."""
+    script_files, words_naming_missing_script_files = [], []
+    for words in split_command_into_words_of_each_simple_command(command):
+        while words and re.fullmatch(r"\w+=.*", words[0]):
+            words = words[1:]
+        if not words:
+            continue
+        command_name = (PureWindowsPath(words[0]).name or words[0]).lower().removesuffix(".exe")
+        runs_script_files = NAME_OF_COMMAND_THAT_RUNS_SCRIPT_FILES.fullmatch(command_name)
+        words_with_script_suffix = [word for word in words
+                                    if word.split("::")[0].lower().endswith(SCRIPT_FILE_SUFFIXES)]
+        if not runs_script_files and words[0] not in words_with_script_suffix:
+            continue
+        candidates = list(words_with_script_suffix)
+        if runs_script_files:
+            candidates += [word for word in words[1:] if not word.startswith("-")][:1]
+        for word in dict.fromkeys(candidates):
+            if (len(word) > LONGEST_WORD_TRIED_AS_FILE_PATH or "\n" in word
+                    or word.startswith(START_OF_PATHS_ON_THE_NAS)):
+                continue
+            path = resolve_word_as_file_path(word, working_directory)
+            if path.is_file():
+                script_files.append(path)
+            elif word in words_with_script_suffix:
+                words_naming_missing_script_files.append(word)
+    return script_files, words_naming_missing_script_files
+
+
+def find_line_with_deletion_wording_in_script_file(script_file: Path) -> str:
+    """"line N: the line" for the first line of the script file that reads as a deletion, or ""
+    when no line does."""
+    command_names_count = script_file.suffix.lower() in SUFFIXES_OF_SCRIPTS_MADE_OF_COMMANDS
+    lines = script_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    for number, line in enumerate(lines, start=1):
+        if find_deletion_wording(line, command_names_count):
+            return f"第 {number} 行：{line.strip()[:120]}"
+    return ""
+
+
+def list_directories_a_target_may_lie_below(working_directory: Path) -> list:
+    """The working directory and the temporary directory, each left out when it is the home
+    directory, a directory above the home directory, or the top of a drive."""
+    home = Path.home().resolve()
+    directories = []
+    for directory in (working_directory.resolve(), Path(tempfile.gettempdir()).resolve()):
+        if directory == home or directory in home.parents or directory == Path(directory.anchor):
+            continue
+        directories.append(directory)
+    return directories
+
+
+def convert_target_to_windows_path_text(target: str, tool_name: str) -> str:
+    """The target as X:\\... text, or "" when it is not written as an absolute path with a drive
+    letter."""
+    if tool_name == TOOL_NAME_OF_BASH:
+        drive_as_directory = re.fullmatch(r"/([A-Za-z])(/.*)?", target)
+        if drive_as_directory:
+            rest = (drive_as_directory.group(2) or "/")[1:]
+            return f"{drive_as_directory.group(1).upper()}:\\" + rest.replace("/", "\\")
+    if re.match(r"[A-Za-z]:[\\/]", target):
+        return target.replace("/", "\\")
+    return ""
+
+
+def find_link_or_git_directory_inside(directory: str, deadline: float) -> str:
+    """Why the inside of the directory is not accepted, or "" when it is."""
+    directories_to_look_in = [directory]
+    while directories_to_look_in:
+        if time.monotonic() > deadline:
+            return f"裡面的東西太多，{SECONDS_ALLOWED_FOR_LOOKING_INSIDE_TARGETS} 秒內看不完"
+        with os.scandir(directories_to_look_in.pop()) as entries:
+            for entry in entries:
+                if entry.is_symlink() or entry.is_junction():
+                    return f"裡面有 junction 或 symlink（{entry.path}）"
+                if entry.name.lower() == ".git":
+                    return f"裡面有 .git（{entry.path}）"
+                if entry.is_dir(follow_symlinks=False):
+                    directories_to_look_in.append(entry.path)
+    return ""
+
+
+def find_reason_target_is_not_accepted(target: str, quoted: bool, tool_name: str,
+                                       directories_a_target_may_lie_below: list,
+                                       deadline: float) -> str:
+    """Why the target is not accepted, or "" when it is."""
+    character_not_accepted = (CHARACTER_NOT_ACCEPTED_IN_QUOTED_TARGET if quoted
+                              else CHARACTER_NOT_ACCEPTED_IN_UNQUOTED_TARGET).search(target)
+    if character_not_accepted:
+        return f"含有不接受的字元「{character_not_accepted.group(0)}」"
+    if tool_name == TOOL_NAME_OF_BASH and "\\" in target:
+        return "Bash 工具裡的路徑分隔要寫 /，不寫 \\"
+    windows_path_text = convert_target_to_windows_path_text(target, tool_name)
+    if not windows_path_text:
+        return "不是帶磁碟代號的絕對路徑（要寫成 C:/… 這種）"
+    text_below_drive = windows_path_text[3:]
+    if not text_below_drive:
+        return "是磁碟的最上層"
+    for name in text_below_drive.removesuffix("\\").split("\\"):
+        if name in ("", ".", "..") or ":" in name or name != name.strip(" ") or name.endswith("."):
+            return f"路徑裡有不接受的一段「{name}」"
+    if not os.path.lexists(windows_path_text):
+        return "不存在"
+    actual_path_text = os.path.realpath(windows_path_text)
+    if os.path.normcase(actual_path_text) != os.path.normcase(str(Path(windows_path_text))):
+        return f"經過 junction、symlink 或短檔名，實際位置是 {actual_path_text}"
+    actual_path = Path(actual_path_text)
+    if not any(directory in actual_path.parents for directory in directories_a_target_may_lie_below):
+        return "不在工作目錄或暫存目錄底下"
+    if ".git" in (part.lower() for part in actual_path.parts):
+        return "是 .git 或在 .git 裡面"
+    if os.path.isdir(actual_path_text):
+        return find_link_or_git_directory_inside(actual_path_text, deadline)
+    return ""
+
+
+def find_reason_deletion_is_not_accepted(command: str, tool_name: str,
+                                         directories_a_target_may_lie_below: list,
+                                         deadline: float) -> str:
+    """Why the command is not an accepted deletion, or "" when it is one."""
+    accepted_form = ACCEPTED_FORM_BY_TOOL_NAME[tool_name].fullmatch(command)
+    if not accepted_form:
+        return "整個呼叫不是只有一個照上面寫法寫的刪除指令"
+    for in_double_quotes, in_single_quotes, unquoted in TARGET_WORD_PARTS.findall(accepted_form.group(1)):
+        target = in_double_quotes or in_single_quotes or unquoted
+        reason = find_reason_target_is_not_accepted(
+            target, not unquoted, tool_name, directories_a_target_may_lie_below, deadline)
+        if reason:
+            return f"目標 {target} {reason}"
+    return ""
+
+
+def compose_refusal_of_deletion(wording: str, reason: str,
+                                directories_a_target_may_lie_below: list) -> str:
+    directories = "、".join(str(directory) for directory in directories_a_target_may_lie_below)
+    return (f"擋下：這個呼叫裡有刪除（{wording}）。這種呼叫不會放行，原樣重送也一樣。\n"
+            "刪除只接受下面這一種寫法，整個呼叫只有這一個指令，不串其它指令：\n"
+            "  Bash 工具：rm -rf \"C:/…/要刪的目標\"\n"
+            "  PowerShell 工具：Remove-Item -Recurse -Force -LiteralPath 'C:\\…\\要刪的目標'\n"
+            "目標要全部符合：\n"
+            "  - 寫成帶磁碟代號的絕對路徑，不含變數、指令代入、萬用字元、~、..\n"
+            "  - 現在存在\n"
+            f"  - 在這個 session 的工作目錄或暫存目錄底下，不是這兩個目錄本身：{directories or '（目前沒有可用的目錄）'}\n"
+            "  - 目標本身、它上層的目錄、它裡面，都沒有 junction、symlink、.git\n"
+            f"這個呼叫沒有被接受的原因：{reason}\n"
+            "接下來：\n"
+            "  - 要刪的東西符合上面的條件：改成上面的寫法再送。\n"
+            "  - 不符合條件：不要換別的指令或寫成腳本去刪；把要刪什麼、為什麼回報給使用者，由使用者自己刪。\n"
+            "  - 這個呼叫不是要刪除，只是文字裡有這些字：改用不含這些字的做法（搜尋檔案內容用 Grep 工具）。\n")
+
+
+def find_refusal_of_call(event) -> str:
+    """The text that refuses the call, or "" when the call goes through."""
+    command = event["tool_input"]["command"]
+    tool_name = event["tool_name"]
+    working_directory = Path(event["cwd"])
+    deadline = time.monotonic() + SECONDS_ALLOWED_FOR_LOOKING_INSIDE_TARGETS
+    wording = find_deletion_wording(command, True)
+    if wording:
+        directories_a_target_may_lie_below = list_directories_a_target_may_lie_below(working_directory)
+        reason = find_reason_deletion_is_not_accepted(
+            command, tool_name, directories_a_target_may_lie_below, deadline)
+        if not reason:
+            return ""
+        return compose_refusal_of_deletion(wording, reason, directories_a_target_may_lie_below)
+    run_of_text = find_run_of_text_that_is_not_in_the_command(command, tool_name)
+    if run_of_text:
+        return (f"擋下：這個呼叫執行的內容不在指令文字裡（{run_of_text}），檢查不了它會不會刪除。"
+                "這種呼叫不會放行，原樣重送也一樣。\n"
+                "把要執行的指令直接寫在呼叫裡，或把內容存成腳本檔再執行那個腳本檔。\n")
+    script_files, words_naming_missing_script_files = (
+        list_script_files_the_command_runs_and_words_naming_missing_ones(command, working_directory))
+    if words_naming_missing_script_files:
+        return (f"擋下：這個呼叫要執行腳本檔 {words_naming_missing_script_files[0]}，"
+                f"但從工作目錄 {working_directory} 找不到它，檢查不了它的內容。\n"
+                "把腳本檔的路徑寫成絕對路徑再送。\n")
+    for script_file in script_files:
+        if script_file.resolve() in SCRIPT_FILES_WHOSE_TEXT_IS_NOT_LOOKED_INTO:
+            continue
+        line = find_line_with_deletion_wording_in_script_file(script_file)
+        if line:
+            return (f"擋下：這個呼叫執行的腳本檔裡有刪除（{script_file} {line}）。"
+                    "含刪除的腳本檔不會放行，原樣重送也一樣。\n"
+                    "不要改寫腳本或換別的指令去執行；把要執行什麼、為什麼回報給使用者，由使用者自己執行。\n")
+    return ""
+
+
+def main():
+    sys.stderr.reconfigure(encoding="utf-8")
+    try:
+        refusal = find_refusal_of_call(json.loads(sys.stdin.buffer.read().decode("utf-8")))
+    except Exception as error:
+        refusal = (f"擋下：刪除檢查執行時出錯（{type(error).__name__}: {error}），"
+                   "這個呼叫沒有被檢查，所以不放行。把這段訊息回報給使用者。\n")
+    if refusal:
+        sys.stderr.write(refusal)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

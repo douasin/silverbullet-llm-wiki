@@ -51,7 +51,7 @@ entry, not the page; entries are added, replaced, merged as aliases, or retired 
 | `bridge/` | MCP bridge container, watchdog and backup scripts | NAS `/volume1/docker/silverbullet-mcp/` |
 | `audio/` | Optional audio → transcript → kb container | NAS `/volume1/docker/kb-audio/` |
 | `space/` | Pages the system needs: manual, home page skeleton, `Config/` | the SilverBullet space |
-| `claude/` | Hook, `settings.json` block, `CLAUDE.md` block, CLI skill | your PC, under `~/.claude/` |
+| `claude/` | Session-start hook, deletion gate (`hooks/`), `settings.json` block, `CLAUDE.md` block, CLI skill; optional self-check gate (`optional/self_check/`) | your PC, under `~/.claude/` |
 | `tools/` | Review script that files new pages into categories | your PC |
 
 ## Requirements

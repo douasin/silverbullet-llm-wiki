@@ -257,6 +257,31 @@ router 轉到反向代理的 port 即可,其餘相同。)
 
 大原文經 kb-audio `api/source` 進 kb 的維護面(主機、secret)見 `infra/audio/README.md`。
 
+### 工具呼叫的記錄與 kb_report
+
+- 每一次 MCP 工具呼叫由 `AppendEventForEveryToolCall`(FastMCP middleware 的 `on_call_tool`)在工具跑完後追加一行 JSON 到
+  `HISTORY_DIR/events/<年-月>.jsonl`:`time`、`session_id`、`client`(連線時報的名字)、`tool`、`target`、`result`。
+  一個月一個檔,過去月份的檔不再變動;月份照容器的時區(UTC)切,每一行的 `time` 帶時區。internal 端點不記。
+- `target` 是呼叫的參數扣掉帶頁面文字的(`content`、`original`、`summaries`、`reasoning`,以及 `kb_search` 以外的 `text`)
+  與另有欄位的(`session_id`、`readme`);`kb_write` 另記各筆總結的分類 `indexes`。`kb_search` 的搜尋字照記。
+- `result` 是 `ok`,或由拒收訊息對出來的類別(`EVENT_RESULT_BY_REFUSAL_WORDING`,由上往下第一個對上的);都對不上記 `錯誤`。
+- 有沒有找到知識照行動分,從記錄就讀得出來:只讀了分類頁、之後什麼都沒做 = 沒有要用的;讀了總結沒讀原文 = 沒有用;
+  只有讀了原文的才不確定,所以只有這一種要呼叫端回報。
+- `kb_read_original` 成功而且回的不是只有一行指向 source 頁的連結(`KB_ORIGINAL_ELSEWHERE_RE`)時,把頁名記進
+  `sessions.json` 的 `originals_unreported`(id → 頁名)。這個 id 有還沒回報的原文時,`readme`、`get_session_id`、`kb_report`
+  以外的工具都拒收並列出那些頁,連再讀一頁原文也不收:讀完一份原文就先回報。
+- `kb_report(result, topic, used)`:`result` 是 `used` 或 `not_used`;`used` 時列出每一筆 `{name, line}`(哪一頁的哪一行)。
+  橋只檢查形狀,不核對頁與行;收下後清掉這個 id 全部還沒回報的原文。內容靠上面的記錄留下。
+- 備份:`funnel_watchdog.sh` 的每日打包與 `tools/sb_backup.py` 都把 `history/events/` 與 `history/sessions.json` 包進去。
+  橋啟動時會建好 `events/`,打包才不會因為目錄不存在而失敗。每日推上 GitLab 的只有頁面版控,不含這些。
+
+### 長度上限
+
+`kb_write` 寫 knowledge / decision / record 時:每一筆 `summaries[].text` 超過 `KB_SUMMARY_MAX_CHARACTERS`(80)、
+`reasoning` 超過 `KB_REASONING_MAX_CHARACTERS`(500)就拒收,訊息寫出現在幾個、上限幾個。單位是字元(Python `len`,
+前後空白去掉後算;中英文、標點、空白、換行各算一個)。source 頁的 `original` 沒有上限:長的東西只放 source 頁。
+只在寫入時檢查,既有的頁不回頭檢查(2026-12-11 量過:總結 585 段有 1 段超過 80,理由 254 段有 28 段超過 500)。
+
 ### 呼叫者與欠帳(session id)
 
 - `get_session_id(directory)`:目錄(反斜線轉 `/`、去尾 `/`、不分大小寫)對一個 8 碼 id,第一次來才發,之後同目錄都回同一個;
@@ -269,7 +294,8 @@ router 轉到反向代理的 port 即可,其餘相同。)
 - 記帳:`kb_write` 帶 `replace` 且帶 `source.type=source` 被接受時,舊知識頁後面的 source 頁(`原文:[[kb/…]]` 那一行)
   和新的不同、而且它的 `被連` 裡除了被取代的頁以外沒有還在提供知識的 kb 頁,就記一筆在這個 id 上,回覆多一行叫它作廢。
   舊 source 頁還有別的知識頁連著時不記;最後一頁被取代時才記。`merge`、`deprecate` 不記。
-- 擋:id 有欠帳時只收 `readme`、`get_session_id`、`kb_read_original`、`kb_deprecate`(`TOOLS_OPEN_WHILE_OLD_SOURCE_IS_OWED`),
+- 擋:id 有欠帳時只收 `readme`、`get_session_id`、`kb_read_original`、`kb_deprecate`、`kb_report`(`TOOLS_OPEN_WHILE_OLD_SOURCE_IS_OWED`;
+  `kb_report` 在裡面,是因為同時還有沒回報的原文時要先回報,`kb_deprecate` 才收),
   其餘拒收並列出每一筆(舊 source 頁、取代它知識頁的新頁)。
 - 銷帳:`kb_deprecate(name=<舊 source 頁>, reason=<新頁 name>)`。source 頁只有在呼叫者的欠帳清單上才收,`reason` 不等於
   那筆的新頁就拒收;收了之後登記成一般的 `⇒ deprecate` 標記(原因寫成「由 kb/<新頁> 取代」),週審時照常 retire。

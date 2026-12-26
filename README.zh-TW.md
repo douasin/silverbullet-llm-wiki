@@ -46,7 +46,7 @@ Karpathy 式 [LLM wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c1
 | `bridge/` | MCP 橋容器、看門狗與備份腳本 | NAS `/volume1/docker/silverbullet-mcp/` |
 | `audio/` | 選配:音檔 → 逐字稿 → kb 的容器 | NAS `/volume1/docker/kb-audio/` |
 | `space/` | 系統需要的頁:手冊、首頁骨架、`Config/` | SilverBullet 空間 |
-| `claude/` | hook、`settings.json` 區塊、`CLAUDE.md` 區塊、CLI skill | 你的電腦,`~/.claude/` 底下 |
+| `claude/` | 開場載入 kb 的 hook、擋刪除的 hook(`hooks/`)、`settings.json` 區塊、`CLAUDE.md` 區塊、CLI skill;選配:自檢 hook(`optional/self_check/`) | 你的電腦,`~/.claude/` 底下 |
 | `tools/` | 把新頁歸進分類的審核腳本 | 你的電腦 |
 
 ## 需求

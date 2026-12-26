@@ -54,7 +54,7 @@ from starlette.responses import (FileResponse, HTMLResponse, JSONResponse,
                                  PlainTextResponse)
 from starlette.routing import Route
 
-BUILD_TAG = "2026-12-11 (kb-audio v2.15: bridge calls carry a session id)"
+BUILD_TAG = "2026-12-24 (kb-audio v2.17: a proposal carries a tag only for another subject)"
 
 SECRET = os.environ["AUDIO_PATH_SECRET"]
 KB_SECRET = os.environ["KB_PATH_SECRET"]
@@ -313,7 +313,8 @@ PROPOSAL_PROMPT = """你是知識庫（kb）的寫入助理。使用者要把一
 - 一個錄音通常拆成 1～5 頁；每頁一個主題。錄音裡有明確「決定採用 X、不用 Y」的才是 decision。
 - summaries 每頁一到兩個 index；同一頁多個 index 時各寫一句對應那個分類的總結。
 - 不要提議 "inbox"。不要提議新的大類。
-- tag 是給路由用的關鍵字，每個 index 兩到四個。
+- tag 多數的頁不帶，"tags" 填 []。只有這頁牽涉到分類路徑以外的另一個主題（別的分類的名字、產品、系統、平台），
+  而且那個詞沒有出現在這一筆的總結、分類路徑、該分類現有的 tag 裡時，才帶那個詞。
 - 不可編造逐字稿沒有的內容；修正誤聽不算編造。
 - 寫完先自己檢查一遍：每個 text 數一次字數，超過 SUMMARY_MAX_CHARS 字的刪到合規；每頁是否只有一個主題
   （一頁塞多件事就拆開）、decision 是否真的是講者定案而非建議、總結是否能單獨讀懂、index 名稱是否對得上頁面內容；
@@ -324,7 +325,11 @@ def ask_claude(model: str, system: str, user: str, max_tokens: int) -> str:
     resp = anthropic_client.messages.create(
         model=model, max_tokens=max_tokens, system=system,
         messages=[{"role": "user", "content": user}])
-    return "".join(block.text for block in resp.content if block.type == "text")
+    text = "".join(block.text for block in resp.content if block.type == "text")
+    if not text.strip():
+        raise RuntimeError(f"{model} 沒有回任何文字（stop_reason={resp.stop_reason}，"
+                           f"max_tokens={max_tokens}，output_tokens={resp.usage.output_tokens}）")
+    return text
 
 
 def context_block(state: dict) -> str:
@@ -349,7 +354,7 @@ async def mcp_call(tool: str, **args) -> str:
 
 async def mcp_call_with_session_id(tool: str, **args) -> str:
     """A bridge tool call under this service's own session id."""
-    session_id = (await mcp_call("get_session_id", directory="kb-audio")).split("：", 1)[1]
+    session_id = (await mcp_call("get_session_id", directory="kb-audio")).split("\n")[0].split("：", 1)[1]
     return await mcp_call(tool, session_id=session_id, **args)
 
 

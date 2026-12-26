@@ -1,0 +1,34 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": [
+              "<absolute path to>/self_check_gate.py",
+              "write"
+            ],
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|PowerShell|Agent|Workflow|ScheduleWakeup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": [
+              "<absolute path to>/self_check_gate.py",
+              "long-task"
+            ],
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

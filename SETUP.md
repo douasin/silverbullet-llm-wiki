@@ -128,6 +128,24 @@ the phone, confirm a single tap no longer opens the keyboard.
 7. Verify: `echo '{"cwd": "/tmp/check"}' | python claude/kb_session_start.py` (with the env set) prints JSON
    whose `additionalContext` holds a `session_id` line and the `kb_index` text. HUMAN: open a new session and
    confirm both are in context.
+8. Deletion gate (`claude/hooks/deletion_gate.py`, written for Claude Code on Windows with Git Bash and
+   PowerShell 7). Merge the `PreToolUse` entry of `claude/settings.json` into `~/.claude/settings.json`; its script
+   path is the absolute path of `claude/hooks/deletion_gate.py` in this clone. In the script, set
+   `FOLDER_OF_FILES_COPIED_TO_THE_NAS` to where this repository is cloned, so that the files deployed to the NAS
+   may still be named in a command. From then on a `Bash` or `PowerShell` call that deletes is refused, unless the
+   whole call is `rm [-r] [-f] "<absolute path>"` or `Remove-Item [-Recurse] [-Force] -LiteralPath '<absolute path>'`
+   and the target lies below the session's working directory or the temporary directory. The rules are listed at
+   the top of the script.
+   A call that runs a script file whose text deletes is refused as well. That includes `sb.py` of the CLI skill
+   (it has a delete command) and the gate scripts themselves: from then on the HUMAN runs those, or adds a file
+   to `SCRIPT_FILES_WHOSE_TEXT_IS_NOT_LOOKED_INTO` in the script to let the AI run it again.
+   HUMAN: verify in your own terminal:
+   `echo '{"tool_name":"Bash","tool_input":{"command":"ls"},"cwd":"."}' | python claude/hooks/deletion_gate.py; echo "exit=$?"`
+   prints `exit=0`; the same line with `"command":"rm -rf build"` prints a refusal and `exit=2`.
+9. Optional module, self-check gate: every file write, and every call that waits or runs long, is refused once;
+   the AI writes its answers to a list of questions into a file and sends the same call again. Nothing else in
+   this repository depends on it. To install it, follow `claude/optional/self_check/README.md`. With the deletion
+   gate of step 8 already on, the HUMAN runs the two check commands of that README's step 3.
 
 ## 8. Knowledge base acceptance
 

@@ -1,0 +1,4 @@
+- [Interpretation Fidelity](feedback_interpretation_fidelity.md) - **最高優先**：不可曲解、不可做沒被允許的事、memory 是合約；memory 已載的錯再犯就失去寫作權
+- [No Silent Long Waits](feedback_no_silent_long_waits.md) - 長時間等待要先取得同意；沒跑過的工具先整支讀完估工作量；使用者說卡住就是卡住
+- [Evidence First](feedback_evidence_first.md) - 證據優先；有程式就直接讀，沒程式才埋 log，推理就是猜
+- [Most Correct Writing](feedback_most_correct_writing.md) - 寫法的取捨只有最正確、不偷工減料；「最小 diff」管的是不動使用者指定以外的東西；引用規則讀全文不拿條目名稱當內容

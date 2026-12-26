@@ -26,7 +26,7 @@ async def main():
     directory = json.load(sys.stdin)["cwd"]
     async with Client(os.environ["SILVERBULLET_MCP_URL"], timeout=20) as c:
         r = await c.call_tool("get_session_id", {"directory": directory})
-        session_line = r.content[0].text
+        session_line = r.content[0].text.split("\n")[0]
         r = await c.call_tool("kb_index", {"session_id": session_line.split("：", 1)[1]},
                               raise_on_error=False)
         return session_line, "\n".join(b.text for b in r.content if hasattr(b, "text"))
