@@ -37,6 +37,23 @@ COMMAND_START = (r"(?:^|[;&|({\n\"'`]|/c\s|\b(?:then|do|else|sudo|xargs|exec|exe
 GIT_UP_TO_SUBCOMMAND = (r"\bgit(?:\.exe)?"
                         r"(?:\s+(?:-c\s+(?:\"[^\"]*\"|'[^']*'|\S+)|-{1,2}[\w-]+(?:=\S+)?))*\s+")
 GIT_TARGET_THAT_IS_A_WHOLE_DIRECTORY = r"(?:\./?|:/|\*)(?=[\s;&|)]|$)"
+# docker rm takes a container away and nothing on the host, so it does not count as a deletion.
+# A docker command that takes volumes away does. The words of a docker command may stand in one
+# string or in a list, so quotes and commas may come between them.
+BETWEEN_WORDS_OF_DOCKER_COMMAND = r"[\s\"',]+"
+DOCKER_UP_TO_SUBCOMMAND = r"\bdocker(?:\.exe)?" + BETWEEN_WORDS_OF_DOCKER_COMMAND
+DOCKER_FLAG_FOR_VOLUMES = r"(?:(?<![\w-])-(?!-)[a-z]*v[a-z]*(?![\w-])|--volumes\b)"
+DOCKER_CONTAINER_REMOVAL = re.compile(
+    DOCKER_UP_TO_SUBCOMMAND + r"(?:container" + BETWEEN_WORDS_OF_DOCKER_COMMAND + r")?rm\b",
+    re.IGNORECASE)
+DOCKER_COMMAND_THAT_TAKES_VOLUMES_AWAY = re.compile("|".join((
+    DOCKER_CONTAINER_REMOVAL.pattern + r"[^;&|\n]*?" + DOCKER_FLAG_FOR_VOLUMES,
+    (r"\bdocker(?:\.exe)?[\s\"',-]+compose\b[^;&|\n]*?\bdown\b[^;&|\n]*?"
+     + DOCKER_FLAG_FOR_VOLUMES),
+    (DOCKER_UP_TO_SUBCOMMAND + r"system" + BETWEEN_WORDS_OF_DOCKER_COMMAND
+     + r"prune\b[^;&|\n]*?--volumes\b"),
+    DOCKER_UP_TO_SUBCOMMAND + r"volume" + BETWEEN_WORDS_OF_DOCKER_COMMAND + r"prune\b",
+)), re.IGNORECASE)
 DELETION_WORDING_ANYWHERE = re.compile("|".join((
     r"(?<![\w-])rm(?:_r?f?|dir|tree)?(?:sync)?(?![\w-])",
     r"(?<![\w-])unlink(?:sync|at)?(?![\w-])",
@@ -115,8 +132,13 @@ CHARACTER_NOT_ACCEPTED_IN_UNQUOTED_TARGET = re.compile(r"[^\w./\\:+=@-]")
 
 def find_deletion_wording(text: str, command_names_count: bool) -> str:
     """The first piece of the text that reads as a deletion, or "" when no piece does. Names that
-    are a deletion only where a command starts are looked for when command_names_count is set."""
-    wording = DELETION_WORDING_ANYWHERE.search(text)
+    are a deletion only where a command starts are looked for when command_names_count is set.
+    A docker command that takes volumes away reads as one; the words of a docker command that
+    takes a container away are left out of the text before the rest is looked at."""
+    wording = DOCKER_COMMAND_THAT_TAKES_VOLUMES_AWAY.search(text)
+    if not wording:
+        text = DOCKER_CONTAINER_REMOVAL.sub(lambda removal: " " * len(removal.group(0)), text)
+        wording = DELETION_WORDING_ANYWHERE.search(text)
     if not wording and command_names_count:
         wording = DELETION_COMMAND_AT_COMMAND_START.search(text)
     if not wording:
