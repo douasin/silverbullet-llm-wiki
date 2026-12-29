@@ -80,8 +80,9 @@ DELETION_COMMAND_AT_COMMAND_START = re.compile(
     COMMAND_START + r"(?:(?:rd|del|erase|ri)(?:\.exe)?(?=\s|$)|format(?:\.com)?\s+[a-z]:)",
     re.IGNORECASE)
 
-INTERPRETER_NAME = (r"(?:bash|sh|zsh|dash|ksh|python[\d.]*w?|py|node|nodejs|deno|bun|pwsh|powershell"
-                    r"|cmd|ruby|perl|php)")
+PYTHON_INTERPRETER_NAME = r"python[\d.]*w?|py"
+INTERPRETER_NAME = (r"(?:bash|sh|zsh|dash|ksh|" + PYTHON_INTERPRETER_NAME
+                    + r"|node|nodejs|deno|bun|pwsh|powershell|cmd|ruby|perl|php)")
 RUN_OF_TEXT_THAT_IS_NOT_IN_THE_COMMAND = re.compile("|".join((
     (r"(?<!\|)\|\s*(?:sudo\s+)?" + INTERPRETER_NAME
      + r"(?:\.exe)?(?:\s+-(?:s\b[^;&|\n]*)?)?\s*(?=$|[;&|)\n])"),
@@ -115,6 +116,9 @@ NAME_OF_COMMAND_THAT_RUNS_SCRIPT_FILES = re.compile(
     + r"|source|\.|tsx|ts-node|uv|uvx|poetry|pipenv|conda|npx|pytest|env|sudo|time|nohup|winpty"
       r"|call|start|command|exec",
     re.IGNORECASE)
+# python -m MODULE with one of these modules reads the files it is given and runs none of them.
+PYTHON_MODULES_THAT_RUN_NONE_OF_THE_FILES_THEY_ARE_GIVEN = ("py_compile",)
+PYTHON_OPTION_THAT_TAKES_NO_VALUE = re.compile(r"-[bBdEiIOPqsSuvx]+")
 
 TARGET_WORD = r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',]+)"
 TARGET_WORD_PARTS = re.compile(r"\"([^\"\n]*)\"|'([^'\n]*)'|([^\s\"',]+)")
@@ -200,6 +204,21 @@ def resolve_word_as_file_path(word: str, working_directory: Path) -> Path:
     return working_directory / text
 
 
+def is_run_of_python_module_that_runs_none_of_the_files_it_is_given(command_name: str,
+                                                                    words: list) -> bool:
+    """Whether the words of the simple command are python, then options that take no value, then
+    -m, then one of the modules that run none of the files they are given."""
+    if not re.fullmatch(PYTHON_INTERPRETER_NAME, command_name):
+        return False
+    words_after_options = words[1:]
+    while (words_after_options
+           and PYTHON_OPTION_THAT_TAKES_NO_VALUE.fullmatch(words_after_options[0])):
+        words_after_options = words_after_options[1:]
+    option_and_module = words_after_options[:2]
+    return (len(option_and_module) == 2 and option_and_module[0] == "-m"
+            and option_and_module[1] in PYTHON_MODULES_THAT_RUN_NONE_OF_THE_FILES_THEY_ARE_GIVEN)
+
+
 def list_script_files_the_command_runs_and_words_naming_missing_ones(command: str,
                                                                     working_directory: Path):
     """(the script files the command runs that exist, the words of the command that name a script
@@ -211,6 +230,8 @@ def list_script_files_the_command_runs_and_words_naming_missing_ones(command: st
         if not words:
             continue
         command_name = (PureWindowsPath(words[0]).name or words[0]).lower().removesuffix(".exe")
+        if is_run_of_python_module_that_runs_none_of_the_files_it_is_given(command_name, words):
+            continue
         runs_script_files = NAME_OF_COMMAND_THAT_RUNS_SCRIPT_FILES.fullmatch(command_name)
         words_with_script_suffix = [word for word in words
                                     if word.split("::")[0].lower().endswith(SCRIPT_FILE_SUFFIXES)]

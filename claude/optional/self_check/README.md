@@ -63,7 +63,7 @@ Claude Code 的 PreToolUse hook。寫入、以及會等待或長時間執行的�
 - `LONG_TASK_QUESTIONS`：等待或長時間執行的題目，現在三題。
 - `MINIMUM_ANSWER_CHARACTERS`：每一題的答案最少幾個字元，現在 10。
 - `MAXIMUM_ANSWER_CHARACTERS`：每一題的答案最多幾個字元，現在 120。
-- `WRITE_ANSWER_REQUIREMENTS`：個別題目的答案另外要過的檢查，現在只有「是否已有等價實作？」那一題：答案只收以「沒有」或「有，這筆用它」開頭的。把這一題從 `WRITE_QUESTIONS` 拿掉時，這一項也要一起拿掉；只拿掉題目，腳本一執行就出錯，之後的呼叫都不會被擋。
+- `WRITE_ANSWER_REQUIREMENTS`：個別題目的答案另外要過的檢查，現在有兩題：「是否已有等價實作？」只收以「沒有」或「有，這筆用它」開頭的答案；問 log、探針、計數的那一題只收以「不是」開頭的答案。把其中一題從 `WRITE_QUESTIONS` 拿掉時，它的這一項也要一起拿掉；只拿掉題目，腳本一執行就出錯，之後的呼叫都不會被擋。
 - `LONG_TIMEOUT_MILLISECONDS`：`timeout` 超過多少毫秒算長時間，現在 60000。
 - `TOOLS_THAT_ALWAYS_RUN_LONG`：每一個呼叫都算長時間的工具。
 - `WAIT_WORDING`：指令文字裡算作等待的詞。

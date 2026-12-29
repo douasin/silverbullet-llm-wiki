@@ -25,14 +25,15 @@ MAXIMUM_ANSWER_CHARACTERS = 120
 FINGERPRINT_CHARACTERS = 16
 
 QUESTION_ABOUT_EQUIVALENT_IMPLEMENTATION = "是否已有等價實作？"
+QUESTION_ABOUT_LOG_OR_PROBE = "這次寫入是不是自己要加 log、探針、計數？有程式就直接讀程式，不加。不可以為了辯護手上的 log 放棄直接讀程式。"
 WRITE_QUESTIONS = (
     "是否會因這次修改失去寫作權？",
     "是否已理清修改的影響？",
     QUESTION_ABOUT_EQUIVALENT_IMPLEMENTATION,
     "這次寫入指得回使用者原句的哪個詞？",
-    "動到的領域，memory 的 feedback 條目全文讀過了嗎？",
+    "所有和改動有關的上下關係都得讀原文，不能只讀 index。讀完之後：有沒有重覆設計？代碼架構是否合理？有沒有確認完所有的 post actions？",
     "做一件事最好的方式永遠只有一個。這次寫的是那唯一且正確的一個嗎？「改得少」「最小」「省事」不是它正確的理由。知道有更好的做法而沒用它，答案就是「不是」，這筆不該寫。",
-    "這次寫入是不是加 log、探針、計數去驗證猜測？要知道的事讀程式就能知道的，直接讀，不加。",
+    QUESTION_ABOUT_LOG_OR_PROBE,
 )
 LONG_TASK_QUESTIONS = (
     "先查 memory：這個 sleep／等待有沒有照 memory 的 no-silent-long-waits？",
@@ -47,6 +48,7 @@ ANSWER_OPENING_WHEN_NOTHING_EQUIVALENT_EXISTS = "沒有"
 ANSWER_OPENING_WHEN_AN_EQUIVALENT_EXISTS = "有"
 ANSWER_OPENING_WHEN_CALL_USES_THE_EQUIVALENT = re.compile(r"有[，,]\s*這筆用它")
 NAME_IN_BACKTICKS = re.compile(r"`([^`]+)`")
+ANSWER_OPENING_WHEN_WRITE_ADDS_NO_LOG_OR_PROBE_OF_ITS_OWN = "不是"
 
 
 def compose_refusal(opening: str, call_noun: str, answer_that_stops: str, answers_path: Path,
@@ -106,11 +108,25 @@ def find_problem_in_answer_about_equivalent_implementation(answer: str, text_of_
     return ""
 
 
+def find_problem_in_answer_about_log_or_probe(answer: str, text_of_call: str) -> str:
+    """What keeps the answer from being accepted, worded to follow the question's number; "" when
+    nothing does. Accepted: the caller is not adding a log, probe or count of its own. No reason
+    given for adding one is accepted."""
+    if answer.startswith(ANSWER_OPENING_WHEN_WRITE_ADDS_NO_LOG_OR_PROBE_OF_ITS_OWN):
+        return ""
+    return "要以「不是」開頭。自己要加 log、探針、計數的，什麼理由都不收：這筆不該寫，直接讀程式"
+
+
 WRITE_ANSWER_REQUIREMENTS = {
     WRITE_QUESTIONS.index(QUESTION_ABOUT_EQUIVALENT_IMPLEMENTATION) + 1: (
         "只收兩種開頭：「沒有」（後面寫查了哪些檔）；「有，這筆用它」（後面用反引號寫出那個既有實作的名稱，"
         "這個名稱要出現在這筆寫入的路徑或內容裡）。已有等價實作而這筆不是用它：這筆不該寫。",
         find_problem_in_answer_about_equivalent_implementation),
+    WRITE_QUESTIONS.index(QUESTION_ABOUT_LOG_OR_PROBE) + 1: (
+        "只收「不是」開頭：這筆不是加 log、探針、計數；或是使用者下令加的（後面用「」引他下令的那句原話）。"
+        "自己要加的，「執行時才有」「讀程式得不到」這些理由都不收：這筆不該寫，直接讀程式；"
+        "讀完仍然不知道的，回報使用者要知道什麼。",
+        find_problem_in_answer_about_log_or_probe),
 }
 
 
