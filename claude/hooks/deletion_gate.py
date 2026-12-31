@@ -1,7 +1,8 @@
 """Claude Code PreToolUse hook for the Bash and PowerShell tools: a call that deletes is refused,
 unless the whole call is the one accepted form and every target of it passes the checks below.
 A call that runs a script file whose text deletes, or that runs text that is not in the command,
-is refused as well. A refused call stays refused however often it is sent again.
+is refused as well. A call refused for one of these reasons stays refused however often it is
+sent again.
 
 usage (stdin is the hook's JSON):
   python deletion_gate.py
@@ -13,10 +14,15 @@ A target is accepted when all of these hold:
   - it is written as an absolute path with a drive letter, without a variable, a command
     substitution, a wildcard, ~ or ..
   - it exists
-  - it lies below the working directory of the session or below the temporary directory, and is
-    neither of the two
   - neither it, nor a directory above it, nor anything inside it is a junction, a symlink or
     named .git
+
+An accepted deletion goes through unasked when every target lies below the working directory of
+the session or below the temporary directory. With a target that lies elsewhere it is refused
+until the answers to the questions about the deletion are accepted, and then goes through when
+the identical call is sent again. The questions are asked the way self_check_gate.py asks its
+own, and that file keeps the answers: it has to stand beside this one, and its after-call hook
+has to be attached to both tools, or a call that has run is not asked again.
 """
 import json
 import os
@@ -25,6 +31,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path, PureWindowsPath
+
+from self_check_gate import (find_problem_in_answer_that_quotes_the_user,
+                             find_refusal_of_call_and_keep_its_records)
 
 TOOL_NAME_OF_BASH = "Bash"
 TOOL_NAME_OF_POWERSHELL = "PowerShell"
@@ -132,6 +141,17 @@ ACCEPTED_FORM_BY_TOOL_NAME = {
 }
 CHARACTER_NOT_ACCEPTED_IN_QUOTED_TARGET = re.compile(r"[^\w ./\\:+=@()-]")
 CHARACTER_NOT_ACCEPTED_IN_UNQUOTED_TARGET = re.compile(r"[^\w./\\:+=@-]")
+
+# What an accepted deletion is asked when a target of it lies below neither the working directory
+# nor the temporary directory.
+ENDING_OF_RECORDS_NAME_OF_DELETION = "-deletion"
+QUESTION_ABOUT_WORDS_OF_THE_USER = "使用者哪一句話叫你刪這個目標？用「」引他的原話。"
+QUESTIONS_ABOUT_DELETION = (
+    QUESTION_ABOUT_WORDS_OF_THE_USER,
+    "這個目標是誰建的？這個 session 建的就寫哪一筆呼叫建的；不是就寫「不是這個 session 建的」。",
+    "目標裡面有什麼？單檔寫檔名與大小；資料夾寫檔案數，以及是哪一筆呼叫列出來的。",
+    "刪掉之後救得回來嗎？寫備份或版控在哪；都沒有就寫「沒有備份也沒有版控，救不回來」。",
+)
 
 
 def find_deletion_wording(text: str, command_names_count: bool) -> str:
@@ -263,18 +283,6 @@ def find_line_with_deletion_wording_in_script_file(script_file: Path) -> str:
     return ""
 
 
-def list_directories_a_target_may_lie_below(working_directory: Path) -> list:
-    """The working directory and the temporary directory, each left out when it is the home
-    directory, a directory above the home directory, or the top of a drive."""
-    home = Path.home().resolve()
-    directories = []
-    for directory in (working_directory.resolve(), Path(tempfile.gettempdir()).resolve()):
-        if directory == home or directory in home.parents or directory == Path(directory.anchor):
-            continue
-        directories.append(directory)
-    return directories
-
-
 def convert_target_to_windows_path_text(target: str, tool_name: str) -> str:
     """The target as X:\\... text, or "" when it is not written as an absolute path with a drive
     letter."""
@@ -305,8 +313,18 @@ def find_link_or_git_directory_inside(directory: str, deadline: float) -> str:
     return ""
 
 
+def list_targets_of_deletion_in_accepted_form(command: str, tool_name: str) -> list:
+    """(target, whether it stands in quotes) for each target of the command, or an empty list when
+    the whole command is not one deletion in the accepted form."""
+    accepted_form = ACCEPTED_FORM_BY_TOOL_NAME[tool_name].fullmatch(command)
+    if not accepted_form:
+        return []
+    return [(in_double_quotes or in_single_quotes or unquoted, not unquoted)
+            for in_double_quotes, in_single_quotes, unquoted
+            in TARGET_WORD_PARTS.findall(accepted_form.group(1))]
+
+
 def find_reason_target_is_not_accepted(target: str, quoted: bool, tool_name: str,
-                                       directories_a_target_may_lie_below: list,
                                        deadline: float) -> str:
     """Why the target is not accepted, or "" when it is."""
     character_not_accepted = (CHARACTER_NOT_ACCEPTED_IN_QUOTED_TARGET if quoted
@@ -329,35 +347,26 @@ def find_reason_target_is_not_accepted(target: str, quoted: bool, tool_name: str
     actual_path_text = os.path.realpath(windows_path_text)
     if os.path.normcase(actual_path_text) != os.path.normcase(str(Path(windows_path_text))):
         return f"經過 junction、symlink 或短檔名，實際位置是 {actual_path_text}"
-    actual_path = Path(actual_path_text)
-    if not any(directory in actual_path.parents for directory in directories_a_target_may_lie_below):
-        return "不在工作目錄或暫存目錄底下"
-    if ".git" in (part.lower() for part in actual_path.parts):
+    if ".git" in (part.lower() for part in Path(actual_path_text).parts):
         return "是 .git 或在 .git 裡面"
     if os.path.isdir(actual_path_text):
         return find_link_or_git_directory_inside(actual_path_text, deadline)
     return ""
 
 
-def find_reason_deletion_is_not_accepted(command: str, tool_name: str,
-                                         directories_a_target_may_lie_below: list,
-                                         deadline: float) -> str:
+def find_reason_deletion_is_not_accepted(command: str, tool_name: str, deadline: float) -> str:
     """Why the command is not an accepted deletion, or "" when it is one."""
-    accepted_form = ACCEPTED_FORM_BY_TOOL_NAME[tool_name].fullmatch(command)
-    if not accepted_form:
+    targets = list_targets_of_deletion_in_accepted_form(command, tool_name)
+    if not targets:
         return "整個呼叫不是只有一個照上面寫法寫的刪除指令"
-    for in_double_quotes, in_single_quotes, unquoted in TARGET_WORD_PARTS.findall(accepted_form.group(1)):
-        target = in_double_quotes or in_single_quotes or unquoted
-        reason = find_reason_target_is_not_accepted(
-            target, not unquoted, tool_name, directories_a_target_may_lie_below, deadline)
+    for target, quoted in targets:
+        reason = find_reason_target_is_not_accepted(target, quoted, tool_name, deadline)
         if reason:
             return f"目標 {target} {reason}"
     return ""
 
 
-def compose_refusal_of_deletion(wording: str, reason: str,
-                                directories_a_target_may_lie_below: list) -> str:
-    directories = "、".join(str(directory) for directory in directories_a_target_may_lie_below)
+def compose_refusal_of_deletion(wording: str, reason: str) -> str:
     return (f"擋下：這個呼叫裡有刪除（{wording}）。這種呼叫不會放行，原樣重送也一樣。\n"
             "刪除只接受下面這一種寫法，整個呼叫只有這一個指令，不串其它指令：\n"
             "  Bash 工具：rm -rf \"C:/…/要刪的目標\"\n"
@@ -365,7 +374,6 @@ def compose_refusal_of_deletion(wording: str, reason: str,
             "目標要全部符合：\n"
             "  - 寫成帶磁碟代號的絕對路徑，不含變數、指令代入、萬用字元、~、..\n"
             "  - 現在存在\n"
-            f"  - 在這個 session 的工作目錄或暫存目錄底下，不是這兩個目錄本身：{directories or '（目前沒有可用的目錄）'}\n"
             "  - 目標本身、它上層的目錄、它裡面，都沒有 junction、symlink、.git\n"
             f"這個呼叫沒有被接受的原因：{reason}\n"
             "接下來：\n"
@@ -375,19 +383,18 @@ def compose_refusal_of_deletion(wording: str, reason: str,
 
 
 def find_refusal_of_call(event) -> str:
-    """The text that refuses the call, or "" when the call goes through."""
+    """The text that refuses the call for what it deletes or runs, or "" when nothing of that
+    refuses it."""
     command = event["tool_input"]["command"]
     tool_name = event["tool_name"]
     working_directory = Path(event["cwd"])
     deadline = time.monotonic() + SECONDS_ALLOWED_FOR_LOOKING_INSIDE_TARGETS
     wording = find_deletion_wording(command, True)
     if wording:
-        directories_a_target_may_lie_below = list_directories_a_target_may_lie_below(working_directory)
-        reason = find_reason_deletion_is_not_accepted(
-            command, tool_name, directories_a_target_may_lie_below, deadline)
+        reason = find_reason_deletion_is_not_accepted(command, tool_name, deadline)
         if not reason:
             return ""
-        return compose_refusal_of_deletion(wording, reason, directories_a_target_may_lie_below)
+        return compose_refusal_of_deletion(wording, reason)
     run_of_text = find_run_of_text_that_is_not_in_the_command(command, tool_name)
     if run_of_text:
         return (f"擋下：這個呼叫執行的內容不在指令文字裡（{run_of_text}），檢查不了它會不會刪除。"
@@ -410,10 +417,58 @@ def find_refusal_of_call(event) -> str:
     return ""
 
 
+def list_directories_below_which_a_target_is_deleted_unasked(working_directory: Path) -> list:
+    """The working directory and the temporary directory, each left out when it is the home
+    directory, a directory above the home directory, or the top of a drive."""
+    home = Path.home().resolve()
+    directories = []
+    for directory in (working_directory.resolve(), Path(tempfile.gettempdir()).resolve()):
+        if directory == home or directory in home.parents or directory == Path(directory.anchor):
+            continue
+        directories.append(directory)
+    return directories
+
+
+def describe_rule_for_deletion_of_targets(event, targets: list):
+    """(opening, call noun, answer that stops, questions, answer requirements) for the deletion of
+    the targets, in the form find_refusal_of_call_and_keep_its_records takes a rule in."""
+    session_id = event["session_id"]
+    answer_requirements = {
+        QUESTIONS_ABOUT_DELETION.index(QUESTION_ABOUT_WORDS_OF_THE_USER) + 1: (
+            "要用「」引原話，「」裡的每一段都要一字不差出現在這個 session 裡使用者打的訊息中。"
+            "使用者沒有叫你刪這個目標：這個呼叫不該送。",
+            lambda answer, text_of_call: find_problem_in_answer_that_quotes_the_user(answer, session_id)),
+    }
+    return (f"這個呼叫要刪的目標不在工作目錄或暫存目錄底下（{'、'.join(targets)}），刪除前先答題。",
+            "呼叫", "不該刪", QUESTIONS_ABOUT_DELETION, answer_requirements)
+
+
+def find_refusal_of_accepted_deletion_and_keep_its_records(event) -> str:
+    """For a call that is a deletion in the accepted form with a target below neither the working
+    directory nor the temporary directory: the text that refuses it until the answers to the
+    questions about the deletion are accepted, with its records kept; "" once they are accepted.
+    "" for any other call."""
+    command = event["tool_input"]["command"]
+    tool_name = event["tool_name"]
+    directories = list_directories_below_which_a_target_is_deleted_unasked(Path(event["cwd"]))
+    targets_asked_about = []
+    for target, _ in list_targets_of_deletion_in_accepted_form(command, tool_name):
+        actual_path = Path(os.path.realpath(convert_target_to_windows_path_text(target, tool_name)))
+        if not any(directory in actual_path.parents for directory in directories):
+            targets_asked_about.append(target)
+    if not targets_asked_about:
+        return ""
+    return find_refusal_of_call_and_keep_its_records(
+        event, describe_rule_for_deletion_of_targets(event, targets_asked_about),
+        ENDING_OF_RECORDS_NAME_OF_DELETION)
+
+
 def main():
     sys.stderr.reconfigure(encoding="utf-8")
     try:
-        refusal = find_refusal_of_call(json.loads(sys.stdin.buffer.read().decode("utf-8")))
+        event = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        refusal = (find_refusal_of_call(event)
+                   or find_refusal_of_accepted_deletion_and_keep_its_records(event))
     except Exception as error:
         refusal = (f"擋下：刪除檢查執行時出錯（{type(error).__name__}: {error}），"
                    "這個呼叫沒有被檢查，所以不放行。把這段訊息回報給使用者。\n")

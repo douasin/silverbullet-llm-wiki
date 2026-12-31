@@ -32,6 +32,32 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": ["<absolute path to>/claude/hooks/self_check_gate.py", "after-call"],
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": ["<absolute path to>/claude/hooks/self_check_gate.py", "after-call"],
+            "timeout": 15
+          }
+        ]
+      }
     ]
   }
 }

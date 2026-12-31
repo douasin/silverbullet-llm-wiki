@@ -29,6 +29,38 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit|Bash|PowerShell|Agent|Workflow|ScheduleWakeup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": [
+              "<absolute path to>/self_check_gate.py",
+              "after-call"
+            ],
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Edit|Write|NotebookEdit|Bash|PowerShell|Agent|Workflow|ScheduleWakeup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": [
+              "<absolute path to>/self_check_gate.py",
+              "after-call"
+            ],
+            "timeout": 15
+          }
+        ]
+      }
     ]
   }
 }
